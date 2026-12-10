@@ -12,6 +12,10 @@ struct AdbResult {
     std::string output;
 };
 
+// Resolves bundled adb.exe next to the module (adb/adb.exe, platform-tools/adb.exe, or adb.exe,
+// walking up parent directories for dev builds), falling back to L"adb.exe" (PATH).
+std::wstring resolve_default_adb_exe();
+
 // Runs adb with the given argument string (already quoted as needed).
 // Enforces timeout_ms (terminating hung adb.exe), isolates inherited handles via
 // PROC_THREAD_ATTRIBUTE_HANDLE_LIST, and aborts early if cancel_flag becomes true.

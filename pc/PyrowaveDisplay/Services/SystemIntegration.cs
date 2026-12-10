@@ -84,7 +84,7 @@ internal sealed class AdbDeviceTracker : IDisposable
         {
             var psi = new ProcessStartInfo
             {
-                FileName = "adb",
+                FileName = DeviceProbeService.FindAdbExecutable(),
                 Arguments = "start-server",
                 UseShellExecute = false,
                 CreateNoWindow = true,

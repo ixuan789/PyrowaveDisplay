@@ -54,7 +54,44 @@ bool is_cancelled(const std::atomic<bool> *cancel_flag) {
     return cancel_flag && cancel_flag->load(std::memory_order_acquire);
 }
 
+bool file_exists_w(const std::wstring &path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
 } // namespace
+
+std::wstring resolve_default_adb_exe() {
+    HMODULE mod = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&resolve_default_adb_exe),
+        &mod);
+
+    wchar_t mod_path[MAX_PATH * 4]{};
+    DWORD len = GetModuleFileNameW(mod, mod_path, static_cast<DWORD>(std::size(mod_path)));
+    if (len == 0 || len >= std::size(mod_path)) {
+        return L"adb.exe";
+    }
+
+    std::wstring dir(mod_path, len);
+    for (int depth = 0; depth < 8; ++depth) {
+        size_t slash = dir.find_last_of(L"\\/");
+        if (slash == std::wstring::npos) break;
+        dir.resize(slash);
+        if (dir.empty() || (dir.size() == 2 && dir[1] == L':')) break;
+
+        const std::wstring candidates[] = {
+            dir + L"\\adb\\adb.exe",
+            dir + L"\\platform-tools\\adb.exe",
+            dir + L"\\adb.exe",
+        };
+        for (const auto &cand : candidates) {
+            if (file_exists_w(cand)) return cand;
+        }
+    }
+    return L"adb.exe";
+}
 
 AdbResult run_adb(const std::wstring &adb_exe,
                   const std::wstring &args,

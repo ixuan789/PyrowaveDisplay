@@ -51,6 +51,24 @@ internal static partial class DeviceProbeService
         return string.IsNullOrEmpty(p) ? null : p;
     }
 
+    /// <summary>
+    /// Resolves bundled adb.exe (adb\adb.exe, platform-tools\adb.exe, or adb.exe), falling back to "adb" on PATH.
+    /// </summary>
+    public static string FindAdbExecutable()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int depth = 0; depth < 8 && dir is not null; depth++, dir = dir.Parent)
+        {
+            var bundledSub = Path.Combine(dir.FullName, "adb", "adb.exe");
+            if (File.Exists(bundledSub)) return bundledSub;
+            var ptSub = Path.Combine(dir.FullName, "platform-tools", "adb.exe");
+            if (File.Exists(ptSub)) return ptSub;
+            var direct = Path.Combine(dir.FullName, "adb.exe");
+            if (File.Exists(direct)) return direct;
+        }
+        return "adb";
+    }
+
     private static string FindBundledFile(string fileName)
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -65,13 +83,13 @@ internal static partial class DeviceProbeService
     public static async Task WakeAndroidClientAsync(string serial, int timeoutMs = 2500)
     {
         if (string.IsNullOrWhiteSpace(serial)) return;
-        await RunProcessAsync("adb", $"-s \"{serial}\" shell am start -n org.pyrowave.usbdisplay/.MainActivity", timeoutMs).ConfigureAwait(false);
+        await RunProcessAsync(FindAdbExecutable(), $"-s \"{serial}\" shell am start -n org.pyrowave.usbdisplay/.MainActivity", timeoutMs).ConfigureAwait(false);
     }
 
     public static async Task<(bool Installed, string VersionName, int VersionCode)> ProbeApkVersionAsync(string serial)
     {
         var (rc, output) = await RunProcessAsync(
-            "adb",
+            FindAdbExecutable(),
             $"-s \"{serial}\" shell \"dumpsys package org.pyrowave.usbdisplay | grep -E 'versionCode=|versionName=' | head -n 2\"",
             6000).ConfigureAwait(false);
         if (rc != 0 && string.IsNullOrWhiteSpace(output)) return (false, "", 0);
@@ -113,15 +131,16 @@ internal static partial class DeviceProbeService
             return (false, "未找到 usb-display-debug.apk");
 
         onStatus?.Invoke("正在通过 ADB 安装客户端...");
-        var (rc, output) = await RunProcessAsync("adb", $"-s \"{serial}\" install -r \"{apkPath}\"", 45000).ConfigureAwait(false);
+        string adb = FindAdbExecutable();
+        var (rc, output) = await RunProcessAsync(adb, $"-s \"{serial}\" install -r \"{apkPath}\"", 45000).ConfigureAwait(false);
         if (rc == 0 && output.Contains("Success", StringComparison.OrdinalIgnoreCase))
             return (true, "安装成功");
 
         if (output.Contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", StringComparison.OrdinalIgnoreCase))
         {
             onStatus?.Invoke("签名不一致，正在卸载旧版并重新安装...");
-            await RunProcessAsync("adb", $"-s \"{serial}\" uninstall org.pyrowave.usbdisplay", 20000).ConfigureAwait(false);
-            var (rc2, out2) = await RunProcessAsync("adb", $"-s \"{serial}\" install \"{apkPath}\"", 45000).ConfigureAwait(false);
+            await RunProcessAsync(adb, $"-s \"{serial}\" uninstall org.pyrowave.usbdisplay", 20000).ConfigureAwait(false);
+            var (rc2, out2) = await RunProcessAsync(adb, $"-s \"{serial}\" install \"{apkPath}\"", 45000).ConfigureAwait(false);
             if (rc2 == 0 && out2.Contains("Success", StringComparison.OrdinalIgnoreCase))
                 return (true, "卸载旧版并重装成功");
             return (false, string.IsNullOrWhiteSpace(out2) ? $"安装失败 (exit {rc2})" : out2.Trim());
@@ -321,7 +340,7 @@ internal static partial class DeviceProbeService
     {
         foreach (var d in registry.Devices) d.IsConnected = false;
 
-        var (rc, devOut) = await RunProcessAsync("adb", "devices -l", 6000).ConfigureAwait(false);
+        var (rc, devOut) = await RunProcessAsync(FindAdbExecutable(), "devices -l", 6000).ConfigureAwait(false);
         if (rc != 0) return registry.Devices;
 
         var serials = new List<string>();
@@ -398,7 +417,7 @@ internal static partial class DeviceProbeService
                   "dumpsys package org.pyrowave.usbdisplay | grep -E 'versionCode=|versionName=' | head -n 2; " +
                   "dumpsys display | grep -E 'DisplayModeRecord|desiredMaxLuminance|mHdrCapabilities|mBrightnessLevelsNits' | head -n 14\"";
 
-        var (rc, output) = await RunProcessAsync("adb", cmd, 8000).ConfigureAwait(false);
+        var (rc, output) = await RunProcessAsync(FindAdbExecutable(), cmd, 8000).ConfigureAwait(false);
         if (rc != 0 && string.IsNullOrWhiteSpace(output)) return null;
 
         string market = "", model = "", brand = "", android = "", speed = "";

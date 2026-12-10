@@ -46,12 +46,13 @@ Android 接收端 (org.pyrowave.usbdisplay)
 | `pc/third_party/pyrowave/` | 内置与 Android 端码流一致的 PyroWave 1.0.0 + Granite 源码（离线编译，无需额外 Vulkan SDK） |
 | `app/` | Android 接收端源码（Java + JNI Vulkan 1.3 `decoder.c` + `pw_input_grab.c` + 预编译 `libpyrowave-shared.so`） |
 | `drivers/` | 随包离线驱动与安装脚本：`sudovda/`、`steam-audio/`、`virtualptp/`、`sunshine/` |
+| `adb/` | 随包内置 Windows Platform-Tools ADB（`adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll`，开箱即用无需单独配置 `PATH`） |
 | `tools/` | WSL2 Android 最小工具链初始化与秒级构建脚本（`wsl-setup-android.sh`、`wsl-build-apk.sh`） |
 | `PROTOCOL.md` | PWD1（视频）/ PWA1（音频）/ PWC1（控制与输入回传）接线协议说明 |
 
 ## 运行环境要求
 
-- **Windows 主机**：Windows 10 19041+ / Windows 11 x64，已安装 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) 并确保 `adb` 在 `PATH` 中。
+- **Windows 主机**：Windows 10 19041+ / Windows 11 x64（发布包已内置 `adb/`，无需手动安装 Android Platform-Tools 或配置环境变量）。
 - **Android 设备**：Android 10+（`arm64-v8a`，支持 Vulkan 1.1+），开启 USB 调试并授权当前电脑。
 - **驱动**：首次打开 `PyrowaveDisplay.exe` 后可直接通过顶部横幅的 UAC 安装按钮一键离线安装 SudoVDA、Steam 虚拟音频驱动与 VirtualPTP 触控板驱动（也可手动以管理员身份运行 `drivers/<驱动名>/install.ps1`）。
 
@@ -100,7 +101,7 @@ dotnet publish .\pc\PyrowaveDisplay\PyrowaveDisplay.csproj -c Release -r win-x64
 将以下内容放入同一发布目录（如 `dist\`）即可开箱即用：
 1. `pc\PyrowaveDisplay\bin\Release\net10.0-windows10.0.22621.0\win-x64\publish\` 中的全部文件（可移除 `.pdb`）
 2. 构建生成的 `usb-display-debug.apk` 与 `pw-input-grab`
-3. 仓库中的 `drivers\` 目录
+3. 仓库中的 `drivers\` 与 `adb\` 目录
 
 ## 开源协议与致谢
 

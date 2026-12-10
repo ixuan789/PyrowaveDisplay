@@ -269,12 +269,14 @@ internal sealed class StreamerService : IDisposable
     private unsafe (nint Handle, int StartRc) CreateAndStartNative(StreamLaunchOptions opt, string? cleanAudio, string? grabPath)
     {
         byte[]? serialBytes = PyrowaveCoreNative.ToNullTerminatedUtf8(opt.Device.Serial);
+        byte[]? adbBytes = PyrowaveCoreNative.ToNullTerminatedUtf8(DeviceProbeService.FindAdbExecutable());
         byte[]? grabBytes = PyrowaveCoreNative.ToNullTerminatedUtf8(grabPath);
         byte[]? devNameBytes = PyrowaveCoreNative.ToNullTerminatedUtf8(opt.Device.ShortTitle);
         byte[]? devGuidBytes = PyrowaveCoreNative.ToNullTerminatedUtf8(opt.Device.MonitorGuid);
         byte[]? audioBytes = PyrowaveCoreNative.ToNullTerminatedUtf8(cleanAudio);
 
         fixed (byte* pSerial = serialBytes)
+        fixed (byte* pAdb = adbBytes)
         fixed (byte* pGrab = grabBytes)
         fixed (byte* pDevName = devNameBytes)
         fixed (byte* pDevGuid = devGuidBytes)
@@ -284,7 +286,7 @@ internal sealed class StreamerService : IDisposable
             {
                 StructSize = (uint)sizeof(PyrowaveCoreNative.PwSessionConfig),
                 SerialUtf8 = pSerial,
-                AdbExeUtf8 = null,
+                AdbExeUtf8 = pAdb,
                 PwInputGrabUtf8 = pGrab,
                 DeviceNameUtf8 = pDevName,
                 DeviceGuidUtf8 = pDevGuid,

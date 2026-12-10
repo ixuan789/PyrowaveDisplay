@@ -134,14 +134,16 @@ internal static class NewDeviceWizardDialog
         CancelBox cancelBox)
     {
         byte[]? serialBytes = PyrowaveCoreNative.ToNullTerminatedUtf8(serial);
+        byte[]? adbBytes = PyrowaveCoreNative.ToNullTerminatedUtf8(DeviceProbeService.FindAdbExecutable());
         fixed (byte* pSerial = serialBytes)
+        fixed (byte* pAdb = adbBytes)
         fixed (int* pCancel = &cancelBox.CancelFlag)
         {
             var cfg = new PyrowaveCoreNative.PwBenchDecodeConfig
             {
                 StructSize = (uint)sizeof(PyrowaveCoreNative.PwBenchDecodeConfig),
                 SerialUtf8 = pSerial,
-                AdbExeUtf8 = null,
+                AdbExeUtf8 = pAdb,
                 HostUtf8 = null,
                 ControlPort = 0,
                 DurationMs = 3000,

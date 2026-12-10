@@ -1196,7 +1196,11 @@ PW_CORE_API PwSessionHandle PW_CALL pw_session_create(const PwSessionConfig *cfg
     opt.port = cfg->port != 0 ? cfg->port : usbdisplay::PWD1_DEFAULT_PORT;
     opt.host = (cfg->host_utf8 && cfg->host_utf8[0] != '\0') ? std::string(cfg->host_utf8) : std::string("127.0.0.1");
     if (cfg->serial_utf8 && cfg->serial_utf8[0] != '\0') opt.serial = cfg->serial_utf8;
-    if (cfg->adb_exe_utf8 && cfg->adb_exe_utf8[0] != '\0') opt.adb_exe = utf8_to_wide(cfg->adb_exe_utf8);
+    if (cfg->adb_exe_utf8 && cfg->adb_exe_utf8[0] != '\0') {
+        opt.adb_exe = utf8_to_wide(cfg->adb_exe_utf8);
+    } else {
+        opt.adb_exe = usbdisplay::resolve_default_adb_exe();
+    }
     if (cfg->pw_input_grab_utf8 && cfg->pw_input_grab_utf8[0] != '\0') {
         opt.pw_input_grab_path = utf8_to_wide(cfg->pw_input_grab_utf8);
     }
@@ -1443,7 +1447,8 @@ PW_CORE_API int32_t PW_CALL pw_bench_decode(const PwBenchDecodeConfig *cfg,
     const std::string host = (cfg->host_utf8 && cfg->host_utf8[0] != '\0') ? cfg->host_utf8 : "127.0.0.1";
     const std::string serial = (cfg->serial_utf8 && cfg->serial_utf8[0] != '\0') ? cfg->serial_utf8 : "";
     const std::wstring adb_exe =
-        (cfg->adb_exe_utf8 && cfg->adb_exe_utf8[0] != '\0') ? utf8_to_wide(cfg->adb_exe_utf8) : L"adb.exe";
+        (cfg->adb_exe_utf8 && cfg->adb_exe_utf8[0] != '\0') ? utf8_to_wide(cfg->adb_exe_utf8)
+                                                            : usbdisplay::resolve_default_adb_exe();
 
     const double budget_ms = 1000.0 / static_cast<double>(fps);
     const double eq_mpix = (static_cast<double>(w) * h * fps / 1e6) * (chroma444 ? 1.35 : 1.0);
