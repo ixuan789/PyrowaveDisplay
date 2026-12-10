@@ -728,25 +728,25 @@ internal static unsafe class Win32Interop
                                 _ => UsbConnectionSpeed.Unknown
                             };
 
-                            if (speed is UsbConnectionSpeed.SuperSpeed or UsbConnectionSpeed.Unknown)
+                            // On Windows USBHub3/xHCI, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX caps
+                            // conn->Speed at 2 (UsbHighSpeed) for SuperSpeed/SuperSpeedPlus devices for legacy
+                            // compatibility; always query EX_V2 to detect active USB 3.0 / 3.2 link speed.
+                            var v2 = new USB_NODE_CONNECTION_INFORMATION_EX_V2
                             {
-                                var v2 = new USB_NODE_CONNECTION_INFORMATION_EX_V2
-                                {
-                                    ConnectionIndex = port,
-                                    Length = (uint)sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2),
-                                    SupportedUsbProtocols = 0x07 // Usb110 | Usb200 | Usb300
-                                };
-                                if (DeviceIoControl(hHub, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2,
-                                        &v2, (uint)sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2),
-                                        &v2, (uint)sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2), out _, 0))
-                                {
-                                    // Bit 2 (0x04) = DeviceIsOperatingAtSuperSpeedPlusOrHigher
-                                    // Bit 0 (0x01) = DeviceIsOperatingAtSuperSpeedOrHigher
-                                    if ((v2.Flags & 0x04) != 0)
-                                        speed = UsbConnectionSpeed.SuperSpeedPlus;
-                                    else if ((v2.Flags & 0x01) != 0)
-                                        speed = UsbConnectionSpeed.SuperSpeed;
-                                }
+                                ConnectionIndex = port,
+                                Length = (uint)sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2),
+                                SupportedUsbProtocols = 0x07 // Usb110 | Usb200 | Usb300
+                            };
+                            if (DeviceIoControl(hHub, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2,
+                                    &v2, (uint)sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2),
+                                    &v2, (uint)sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2), out _, 0))
+                            {
+                                // Bit 2 (0x04) = DeviceIsOperatingAtSuperSpeedPlusOrHigher
+                                // Bit 0 (0x01) = DeviceIsOperatingAtSuperSpeedOrHigher
+                                if ((v2.Flags & 0x04) != 0)
+                                    speed = UsbConnectionSpeed.SuperSpeedPlus;
+                                else if ((v2.Flags & 0x01) != 0)
+                                    speed = UsbConnectionSpeed.SuperSpeed;
                             }
 
                             if (speed != UsbConnectionSpeed.Unknown)
