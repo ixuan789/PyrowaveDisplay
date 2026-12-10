@@ -36,6 +36,7 @@ final class ControlServer implements Runnable {
     private static final int MSG_DECODE_BENCH_REQ = 0x03;
     private static final int MSG_SET_EXCLUSIVE_MODE = 0x04;
     private static final int MSG_SET_COLOR_CONFIG = 0x05;
+    private static final int MSG_SET_AUDIO_BUFFER = 0x06;
 
     // Android -> PC
     private static final int MSG_TELEMETRY = 0x81;
@@ -53,6 +54,7 @@ final class ControlServer implements Runnable {
         void onSetOrientation(int mode);
         void onSetExclusiveMode(int mode);
         void onSetColorConfig(int gamut, int gamma, int hdrMaxNits);
+        void onSetAudioBufferMs(int bufferMs);
     }
 
     private final Listener listener;
@@ -296,6 +298,18 @@ final class ControlServer implements Runnable {
                 Log.i(TAG, "Updated colorConfig: gamut=" + gamut
                         + " gamma=" + gamma + " hdrMaxNits=" + hdrMaxNits);
                 if (listener != null) listener.onSetColorConfig(gamut, gamma, hdrMaxNits);
+                break;
+            }
+            case MSG_SET_AUDIO_BUFFER: {
+                if (payload.length != 2) {
+                    Log.w(TAG, "SET_AUDIO_BUFFER invalid length: " + payload.length);
+                    return;
+                }
+                int bufferMs = ((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF);
+                if (bufferMs < 15) bufferMs = 15;
+                if (bufferMs > 300) bufferMs = 300;
+                Log.i(TAG, "Updated audioBufferMs=" + bufferMs);
+                if (listener != null) listener.onSetAudioBufferMs(bufferMs);
                 break;
             }
             default:

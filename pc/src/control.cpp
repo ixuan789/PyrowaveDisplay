@@ -254,6 +254,12 @@ bool ControlClient::send_color_config(uint8_t gamut, uint8_t gamma, uint16_t hdr
     return send_frame(PWC1_MSG_SET_COLOR_CONFIG, payload, sizeof(payload), error_out);
 }
 
+bool ControlClient::send_audio_buffer_ms(uint16_t buffer_ms, std::string &error_out) {
+    uint8_t payload[2]{};
+    write_be16(payload, buffer_ms);
+    return send_frame(PWC1_MSG_SET_AUDIO_BUFFER, payload, sizeof(payload), error_out);
+}
+
 // Returns: 1 = ok, 0 = timeout (no data yet), -1 = closed/error/cancelled
 int ControlClient::recv_exact_poll(uint8_t *dst, size_t len, int timeout_ms, const volatile int32_t *cancel_flag) {
     size_t got = 0;

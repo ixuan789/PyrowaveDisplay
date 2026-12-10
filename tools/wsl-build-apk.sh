@@ -71,8 +71,8 @@ sed 's|<manifest |<manifest package="org.pyrowave.usbdisplay" |' \
   -A "$SRC/app/src/main/assets" \
   --min-sdk-version 29 \
   --target-sdk-version 35 \
-  --version-code 4 \
-  --version-name 1.3 \
+  --version-code 5 \
+  --version-name 1.4 \
   -o "$OUT_WORK/unaligned.apk"
 
 # Add classes.dex (deflated) and native .so libraries (stored uncompressed for 4K mmap alignment).

@@ -27,6 +27,18 @@ internal sealed class DeviceViewModel : ObservableObject
     public static readonly string[] GammaLabels = ["标准 (sRGB / PQ)", "Gamma 2.2 (暗部校正)"];
     public static readonly string[] VddBackendLabels = ["自动", "SudoVDA", "Sunshine VDD"];
     public static readonly string[] InFlightLabels = ["1 帧", "2 帧"];
+    public static readonly ushort[] AudioBufferMsTable = [20, 30, 45, 65, 90, 120, 160, 220];
+    public static readonly string[] AudioBufferLabels =
+    [
+        "1 档 · 20 ms（极低延迟）",
+        "2 档 · 30 ms（低延迟）",
+        "3 档 · 45 ms（默认平衡）",
+        "4 档 · 65 ms（稳定）",
+        "5 档 · 90 ms（高抗抖动）",
+        "6 档 · 120 ms（强缓冲）",
+        "7 档 · 160 ms（超大缓冲）",
+        "8 档 · 220 ms（最大稳态）"
+    ];
 
     private readonly MainViewModel _main;
     private readonly AsyncRelayCommand _toggleStreamCommand;
@@ -446,9 +458,31 @@ internal sealed class DeviceViewModel : ObservableObject
             Model.EnableAudio = value;
             OnPropertyChanged();
             _main.SaveRegistry();
+            RecalculateEstimate();
             MarkPendingIfStreaming();
         }
     }
+
+    // Zero-reconnect live hot-update: 8-level Audio Buffer
+    public int AudioBufferLevel
+    {
+        get => Math.Clamp(Model.AudioBufferLevel, 0, AudioBufferLabels.Length - 1);
+        set
+        {
+            int clamped = Math.Clamp(value, 0, AudioBufferLabels.Length - 1);
+            if (Model.AudioBufferLevel == clamped) return;
+            Model.AudioBufferLevel = clamped;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(AudioBufferMs));
+            _main.SaveRegistry();
+            if (!_main.TryHotUpdateAudioBuffer(this))
+            {
+                MarkPendingIfStreaming();
+            }
+        }
+    }
+
+    public ushort AudioBufferMs => AudioBufferMsTable[AudioBufferLevel];
 
     // Zero-reconnect live hot-update: Color Gamut
     public int ColorGamutIndex
@@ -779,21 +813,27 @@ internal sealed class DeviceViewModel : ObservableObject
         return PerformanceModel.Estimate(
             res.Width, res.Height, fps, c444, hdr,
             _main.HostMaxEncodeEqMPix, Model.MaxDecodeEqMPix, usbMax,
-            inFlight, Model.ManualBitrateMode, Model.BitrateOffsetPercent, Model.ManualBitrateMbps);
+            inFlight, Model.ManualBitrateMode, Model.BitrateOffsetPercent, Model.ManualBitrateMbps,
+            EnableAudio);
     }
 
     public void RecalculateEstimate()
     {
         var est = ComputeEstimate();
+        string reserveTag = $"为{(EnableAudio ? "音频/控制" : "控制")}预留 {est.ReservedUsbMbps:0} Mbps";
 
-        if (Model.ManualBitrateMode)
+        if (est.CappedByUsbHeadroom)
         {
-            BitrateSummary = $"自定义 {est.EffectiveBitrateMbps:0} Mbps（推荐 {est.RecommendedBitrateMbps:0} Mbps · 约 {est.FrameBudgetKiB:0} KiB/帧）";
+            BitrateSummary = $"USB 保护限速 {est.EffectiveBitrateMbps:0} Mbps（{reserveTag} · 约 {est.FrameBudgetKiB:0} KiB/帧）";
+        }
+        else if (Model.ManualBitrateMode)
+        {
+            BitrateSummary = $"自定义 {est.EffectiveBitrateMbps:0} Mbps（推荐 {est.RecommendedBitrateMbps:0} Mbps · 约 {est.FrameBudgetKiB:0} KiB/帧 · {reserveTag}）";
         }
         else
         {
             string sign = Model.BitrateOffsetPercent >= 0 ? "+" : "";
-            BitrateSummary = $"推荐偏移 {sign}{Model.BitrateOffsetPercent:0}% · {est.EffectiveBitrateMbps:0} Mbps（约 {est.FrameBudgetKiB:0} KiB/帧）";
+            BitrateSummary = $"推荐偏移 {sign}{Model.BitrateOffsetPercent:0}% · {est.EffectiveBitrateMbps:0} Mbps（约 {est.FrameBudgetKiB:0} KiB/帧 · {reserveTag}）";
         }
 
         FeasibilityLevel = est.Feasibility;
@@ -838,6 +878,7 @@ internal sealed class DeviceViewModel : ObservableObject
         OnPropertyChanged(nameof(EnableHdr));
         OnPropertyChanged(nameof(HdrHint));
         OnPropertyChanged(nameof(EnableAudio));
+        OnPropertyChanged(nameof(AudioBufferLevel));
         OnPropertyChanged(nameof(ColorGamutIndex));
         OnPropertyChanged(nameof(GammaIndex));
         OnPropertyChanged(nameof(AutoConnectOnPlug));
@@ -940,6 +981,7 @@ internal sealed class DeviceViewModel : ObservableObject
             OrientationMode = OrientationMode,
             InputMask = StreamerService.ComputeInputMask(Model),
             EnableAudio = enableAudio,
+            AudioBufferMs = AudioBufferMs,
             AudioDevice = enableAudio ? audioDevice : null,
             TestPattern = testPattern,
             HasGpuLuid = preferredGpu is not null,

@@ -471,6 +471,18 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         return false;
     }
 
+    public bool TryHotUpdateAudioBuffer(DeviceViewModel dev)
+    {
+        if (!IsActiveStreamingDevice(dev)) return false;
+        ushort ms = dev.AudioBufferMs;
+        if (_streamer.TryUpdateAudioBufferMs(ms))
+        {
+            Settings.AppendLog($"已热更新音频缓冲：{DeviceViewModel.AudioBufferLabels[dev.AudioBufferLevel]}");
+            return true;
+        }
+        return false;
+    }
+
     private bool IsActiveStreamingDevice(DeviceViewModel dev) =>
         dev.IsStreaming &&
         _streamingSerial is not null &&

@@ -26,24 +26,28 @@ final class AudioReceiver implements Runnable {
     private static final String TAG = "UsbDisplay";
     private static final int MAGIC_PWA1 = 0x50574131; // "PWA1"
     private static final int MAX_CHUNK = 65536;
-    private static final int SOCKET_RX_BUF_BYTES = 16384;
-    private static final int STREAM_BUF_BYTES = 4096;
+    private static final int SOCKET_RX_BUF_BYTES = 131072;
+    private static final int STREAM_BUF_BYTES = 65536;
     private static final int HANDSHAKE_TIMEOUT_MS = 15000;
     private static final int STREAM_TIMEOUT_MS = 5000;
-    private static final int TARGET_BUF_MS = 25;
-    private static final int MAX_BACKLOG_MS = 45;
-    private static final int TARGET_BACKLOG_MS = 15;
+    private static final int DEFAULT_TARGET_BUF_MS = 45;
     private static final long SILENCE_PAUSE_MS = 1500L;
     private static final long DROP_LOG_INTERVAL_NS = 2_000_000_000L;
 
     private volatile boolean stopped;
     private volatile boolean listening;
+    private volatile int requestedTargetBufMs = DEFAULT_TARGET_BUF_MS;
     private ServerSocket server;
     private Socket client;
     private AudioTrack activeTrack;
 
     boolean isListening() {
         return listening && !stopped;
+    }
+
+    void setTargetBufferMs(int ms) {
+        int clamped = Math.max(15, Math.min(300, ms));
+        requestedTargetBufMs = clamped;
     }
 
     /** Closes only the active client socket & interrupts AudioTrack.write() while keeping port 47101 bound. */
@@ -133,37 +137,12 @@ final class AudioReceiver implements Runnable {
             throw new IOException("AudioTrack.getMinBufferSize 失败: " + minBuf);
         }
         int frameBytes = channels * 2;
-        int targetBuf = (sampleRate * frameBytes * TARGET_BUF_MS) / 1000;
-        int bufSize = Math.max(Math.max(minBuf, frameBytes * 256), targetBuf);
-        bufSize = ((bufSize + frameBytes - 1) / frameBytes) * frameBytes;
-
-        AudioAttributes attrs = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
-                .build();
-        AudioFormat fmt = new AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(sampleRate)
-                .setChannelMask(channelMask)
-                .build();
-
-        AudioTrack track = new AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(fmt)
-                .setBufferSizeInBytes(bufSize)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .build();
-        if (track.getState() != AudioTrack.STATE_INITIALIZED) {
-            track.release();
-            throw new IOException("AudioTrack 初始化失败 (state=" + track.getState() + ")");
-        }
-
-        final int maxBacklogBytes = (sampleRate * frameBytes * MAX_BACKLOG_MS) / 1000;
-        final int targetBacklogBytes = (sampleRate * frameBytes * TARGET_BACKLOG_MS) / 1000;
+        int appliedTargetMs = requestedTargetBufMs;
+        AudioTrack track = createTrack(sampleRate, channelMask, minBuf, frameBytes, appliedTargetMs);
+        int maxBacklogBytes = computeMaxBacklogBytes(sampleRate, frameBytes, appliedTargetMs);
+        int targetBacklogBytes = computeTargetBacklogBytes(sampleRate, frameBytes, appliedTargetMs);
         long lastDropLogNs = 0;
 
-        Log.i(TAG, "Opened low-latency AudioTrack: " + sampleRate + "Hz " + channels + "ch 16-bit PCM (buf=" + bufSize + "B)");
         byte[] buf = new byte[8192];
         boolean playing = false;
         long lastPcmMs = SystemClock.elapsedRealtime();
@@ -180,6 +159,36 @@ final class AudioReceiver implements Runnable {
             playing = true;
             peer.setSoTimeout(STREAM_TIMEOUT_MS);
             while (!stopped) {
+                int wantMs = requestedTargetBufMs;
+                if (wantMs != appliedTargetMs) {
+                    AudioTrack newTrack = null;
+                    try {
+                        newTrack = createTrack(sampleRate, channelMask, minBuf, frameBytes, wantMs);
+                    } catch (IOException ex) {
+                        Log.w(TAG, "Failed to reconfigure AudioTrack to " + wantMs + "ms: " + ex.getMessage());
+                    }
+                    if (newTrack != null) {
+                        AudioTrack oldTrack = track;
+                        synchronized (this) {
+                            if (stopped) {
+                                newTrack.release();
+                                break;
+                            }
+                            activeTrack = newTrack;
+                        }
+                        interruptTrack(oldTrack);
+                        oldTrack.release();
+                        track = newTrack;
+                        appliedTargetMs = wantMs;
+                        maxBacklogBytes = computeMaxBacklogBytes(sampleRate, frameBytes, appliedTargetMs);
+                        targetBacklogBytes = computeTargetBacklogBytes(sampleRate, frameBytes, appliedTargetMs);
+                        track.play();
+                        playing = true;
+                    } else {
+                        appliedTargetMs = wantMs;
+                    }
+                }
+
                 int len = in.readInt();
                 if (len == 0) {
                     if (playing && SystemClock.elapsedRealtime() - lastPcmMs > SILENCE_PAUSE_MS) {
@@ -192,7 +201,7 @@ final class AudioReceiver implements Runnable {
                 if (buf.length < len) buf = new byte[len];
                 in.readFully(buf, 0, len);
 
-                // Drain-to-latest: discard stale queued PCM packets if backlog exceeds ~45ms.
+                // Drain-to-latest: discard stale queued PCM packets only when backlog exceeds configured threshold.
                 if (in.available() > maxBacklogBytes) {
                     int droppedPackets = 0;
                     int droppedBytes = 0;
@@ -235,5 +244,50 @@ final class AudioReceiver implements Runnable {
             interruptTrack(track);
             track.release();
         }
+    }
+
+    private static int computeMaxBacklogBytes(int sampleRate, int frameBytes, int targetMs) {
+        int maxMs = Math.max(targetMs + 30, (targetMs * 9) / 5);
+        return (int) (((long) sampleRate * frameBytes * maxMs) / 1000L);
+    }
+
+    private static int computeTargetBacklogBytes(int sampleRate, int frameBytes, int targetMs) {
+        int tgtMs = Math.max(15, (targetMs * 3) / 5);
+        return (int) (((long) sampleRate * frameBytes * tgtMs) / 1000L);
+    }
+
+    private static AudioTrack createTrack(int sampleRate, int channelMask, int minBuf, int frameBytes, int targetMs) throws IOException {
+        int targetBuf = (int) (((long) sampleRate * frameBytes * targetMs) / 1000L);
+        int bufSize = Math.max(Math.max(minBuf, frameBytes * 256), targetBuf);
+        bufSize = ((bufSize + frameBytes - 1) / frameBytes) * frameBytes;
+
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
+                .build();
+        AudioFormat fmt = new AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(channelMask)
+                .build();
+
+        int perfMode = targetMs <= 65
+                ? AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+                : AudioTrack.PERFORMANCE_MODE_NONE;
+
+        AudioTrack track = new AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(fmt)
+                .setBufferSizeInBytes(bufSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(perfMode)
+                .build();
+        if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+            track.release();
+            throw new IOException("AudioTrack 初始化失败 (state=" + track.getState() + ")");
+        }
+        Log.i(TAG, "Opened AudioTrack: " + sampleRate + "Hz 16-bit PCM (target=" + targetMs
+                + "ms, buf=" + bufSize + "B, lowLatency=" + (perfMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) + ")");
+        return track;
     }
 }

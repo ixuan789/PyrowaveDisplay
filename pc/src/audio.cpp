@@ -148,15 +148,21 @@ AudioStreamer::~AudioStreamer() {
     stop();
 }
 
-void AudioStreamer::start(const std::string &host, uint16_t port, const std::string &device_filter, LogFn log_fn) {
+void AudioStreamer::start(const std::string &host, uint16_t port, const std::string &device_filter, LogFn log_fn, uint16_t buffer_ms) {
     stop();
     host_ = host;
     port_ = port;
     device_filter_ = device_filter;
     log_fn_ = std::move(log_fn);
+    set_buffer_ms(buffer_ms);
     stop_.store(false);
     streaming_.store(false);
     worker_ = std::thread(&AudioStreamer::run_loop, this);
+}
+
+void AudioStreamer::set_buffer_ms(uint16_t buffer_ms) {
+    uint16_t clamped = static_cast<uint16_t>(std::clamp<int>(buffer_ms > 0 ? buffer_ms : 45, 15, 300));
+    buffer_ms_.store(clamped, std::memory_order_release);
 }
 
 void AudioStreamer::stop() {
@@ -185,6 +191,7 @@ std::string AudioStreamer::active_device_name() const {
 }
 
 void AudioStreamer::run_loop() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool need_uninit = SUCCEEDED(hr_co);
 
@@ -256,7 +263,8 @@ void AudioStreamer::run_loop() {
         want.nBlockAlign = want.nChannels * (want.wBitsPerSample / 8);
         want.nAvgBytesPerSec = want.nSamplesPerSec * want.nBlockAlign;
 
-        const REFERENCE_TIME buf_dur = 200000; // 20ms in 100ns units
+        const uint16_t cur_buf_ms = buffer_ms_.load(std::memory_order_acquire);
+        const REFERENCE_TIME buf_dur = static_cast<REFERENCE_TIME>(std::clamp<int>(cur_buf_ms, 20, 100)) * 10000LL; // 100ns units
         bool direct_pcm16 = false;
         uint32_t out_rate = 48000;
         uint16_t src_channels = 2;
@@ -327,7 +335,7 @@ void AudioStreamer::run_loop() {
         }
         int nodelay = 1;
         setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay), sizeof(nodelay));
-        int sndbuf = 16384;
+        int sndbuf = 131072;
         setsockopt(sock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char *>(&sndbuf), sizeof(sndbuf));
         DWORD tv = 3000;
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
@@ -421,8 +429,6 @@ void AudioStreamer::run_loop() {
         streaming_.store(true);
         std::vector<uint8_t> pkt_buf;
         std::vector<uint8_t> drain_pcm;
-        const size_t max_backlog_bytes = static_cast<size_t>(out_rate) * 40u / 1000u * 4u; // 40ms stereo s16
-        const size_t keep_fresh_bytes = static_cast<size_t>(out_rate) * 20u / 1000u * 4u;  // 20ms stereo s16
         auto last_def_check = std::chrono::steady_clock::now();
         auto last_send_time = std::chrono::steady_clock::now();
         bool broken = false;
@@ -512,7 +518,13 @@ void AudioStreamer::run_loop() {
             }
 
             if (!broken && !drain_pcm.empty()) {
-                // If WASAPI backlog exceeded 40ms, skip older samples and send only the freshest <= 20ms.
+                // Scale WASAPI backlog threshold dynamically with user-configured audio buffer.
+                const uint32_t cfg_ms = static_cast<uint32_t>(buffer_ms_.load(std::memory_order_acquire));
+                const uint32_t max_ms = std::max<uint32_t>(45u, cfg_ms * 2u);
+                const uint32_t keep_ms = std::max<uint32_t>(20u, cfg_ms);
+                const size_t max_backlog_bytes = static_cast<size_t>(out_rate) * max_ms / 1000u * 4u;
+                const size_t keep_fresh_bytes = static_cast<size_t>(out_rate) * keep_ms / 1000u * 4u;
+
                 const uint8_t *send_ptr = drain_pcm.data();
                 size_t send_bytes = drain_pcm.size();
                 if (send_bytes > max_backlog_bytes && keep_fresh_bytes < send_bytes) {

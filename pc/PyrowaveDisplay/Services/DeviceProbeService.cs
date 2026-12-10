@@ -16,8 +16,8 @@ namespace PyrowaveDisplay.Services;
 
 internal static partial class DeviceProbeService
 {
-    public const string BundledApkVersionName = "1.3";
-    public const int BundledApkVersionCode = 4;
+    public const string BundledApkVersionName = "1.4";
+    public const int BundledApkVersionCode = 5;
 
     [GeneratedRegex(@"versionCode=(\d+)")]
     private static partial Regex VersionCodeRegex();

@@ -67,6 +67,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean appliedWindowHdr;
     private int appliedWindowGamut;
     private int requestedGamut = 1;
+    private volatile int requestedAudioBufferMs = 45;
 
     private boolean vulkanProbed;
     private String vulkanInfo = "Vulkan: 探测中...";
@@ -299,6 +300,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                         if (streaming) updateWindowColorMode(streamIsHdr, requestedGamut);
                     });
                 }
+                @Override public void onSetAudioBufferMs(int bufferMs) {
+                    requestedAudioBufferMs = bufferMs;
+                    AudioReceiver ar = audioReceiver;
+                    if (ar != null) ar.setTargetBufferMs(bufferMs);
+                }
             });
             CONTROL.execute(controlServer);
             if (receiver != null) {
@@ -361,6 +367,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         if (audioReceiver == null) {
             audioReceiver = new AudioReceiver();
+            audioReceiver.setTargetBufferMs(requestedAudioBufferMs);
             AUDIO.execute(audioReceiver);
         }
     }

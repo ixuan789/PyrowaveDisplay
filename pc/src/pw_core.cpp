@@ -42,7 +42,8 @@ static_assert(offsetof(PwTelemetry, enc_ms) == 16, "PwTelemetry.enc_ms alignment
 static_assert(sizeof(PwSessionCallbacks) == 40, "PwSessionCallbacks size mismatch");
 static_assert(offsetof(PwSessionConfig, bitrate_mbps) == 112, "PwSessionConfig.bitrate_mbps alignment mismatch");
 static_assert(offsetof(PwSessionConfig, gpu_luid_low) == 136, "PwSessionConfig.gpu_luid_low alignment mismatch");
-static_assert(sizeof(PwSessionConfig) == 144, "PwSessionConfig size mismatch");
+static_assert(offsetof(PwSessionConfig, audio_buffer_ms) == 144, "PwSessionConfig.audio_buffer_ms alignment mismatch");
+static_assert(sizeof(PwSessionConfig) == 152, "PwSessionConfig size mismatch");
 static_assert(offsetof(PwBenchEncodeConfig, gpu_luid_low) == 16, "PwBenchEncodeConfig.gpu_luid_low alignment mismatch");
 static_assert(sizeof(PwBenchEncodeConfig) == 24, "PwBenchEncodeConfig size mismatch");
 static_assert(offsetof(PwBenchTierResult, avg_ms) == 24, "PwBenchTierResult.avg_ms alignment mismatch");
@@ -172,6 +173,7 @@ struct SessionOptions {
     uint8_t gamma_mode = 0;
     bool has_gpu_luid = false;
     LUID gpu_luid{};
+    uint16_t audio_buffer_ms = 45;
 };
 
 void compute_virtual_size(const SessionOptions &opt, int dev_w, int dev_h, int &vdd_w, int &vdd_h) {
@@ -306,9 +308,11 @@ struct PwSession {
     uint8_t live_color_gamut_ = 0;
     uint8_t live_gamma_mode_ = 0;
     uint16_t live_hdr_max_nits_ = 1000;
+    uint16_t live_audio_buffer_ms_ = 45;
     bool dirty_orientation_ = false;
     bool dirty_input_mask_ = false;
     bool dirty_color_config_ = false;
+    bool dirty_audio_buffer_ = false;
 
     PwSession(const SessionOptions &opt, const PwSessionCallbacks &cbs)
         : opt_(opt),
@@ -317,7 +321,8 @@ struct PwSession {
           live_input_mask_(opt.input_mask),
           live_color_gamut_(opt.color_gamut),
           live_gamma_mode_(opt.gamma_mode),
-          live_hdr_max_nits_(opt.hdr_max_nits) {}
+          live_hdr_max_nits_(opt.hdr_max_nits),
+          live_audio_buffer_ms_(opt.audio_buffer_ms) {}
 
     ~PwSession() {
         stop();
@@ -396,6 +401,14 @@ struct PwSession {
             live_hdr_max_nits_ = static_cast<uint16_t>(std::clamp<int>(hdr_max_nits, 100, 10000));
         }
         dirty_color_config_ = true;
+        return PW_OK;
+    }
+
+    int32_t set_audio_buffer_ms(uint16_t buffer_ms) {
+        uint16_t clamped = static_cast<uint16_t>(std::clamp<int>(buffer_ms > 0 ? buffer_ms : 45, 15, 300));
+        std::lock_guard<std::mutex> lk(hot_mu_);
+        live_audio_buffer_ms_ = clamped;
+        dirty_audio_buffer_ = true;
         return PW_OK;
     }
 
@@ -677,7 +690,12 @@ struct PwSession {
             if (stop_flag_.load(std::memory_order_acquire)) break;
 
             if (opt_.enable_audio) {
-                audio_streamer.start(opt_.host, audio_port, opt_.audio_device, sub_logger);
+                uint16_t cur_audio_ms = 45;
+                {
+                    std::lock_guard<std::mutex> hlk(hot_mu_);
+                    cur_audio_ms = live_audio_buffer_ms_;
+                }
+                audio_streamer.start(opt_.host, audio_port, opt_.audio_device, sub_logger, cur_audio_ms);
             }
 
             usbdisplay::DesktopCapture capture;
@@ -925,7 +943,7 @@ struct PwSession {
                 std::string ctrl_err;
                 if (control_client.connect(opt_.host, control_port, 2000, ctrl_err, &stop_flag_)) {
                     uint8_t cur_orient = 0, cur_mask = 0, cur_gamut = 0, cur_gamma = 0;
-                    uint16_t cur_nits = 1000;
+                    uint16_t cur_nits = 1000, cur_audio_ms = 45;
                     {
                         std::lock_guard<std::mutex> hlk(hot_mu_);
                         cur_orient = live_orientation_;
@@ -933,13 +951,17 @@ struct PwSession {
                         cur_gamut = live_color_gamut_;
                         cur_gamma = live_gamma_mode_;
                         cur_nits = live_hdr_max_nits_;
+                        cur_audio_ms = live_audio_buffer_ms_;
                         dirty_orientation_ = false;
                         dirty_input_mask_ = false;
                         dirty_color_config_ = false;
+                        dirty_audio_buffer_ = false;
                     }
                     std::string send_err;
                     control_client.send_orientation(cur_orient, send_err);
                     control_client.send_color_config(cur_gamut, cur_gamma, cur_nits, send_err);
+                    control_client.send_audio_buffer_ms(cur_audio_ms, send_err);
+                    audio_streamer.set_buffer_ms(cur_audio_ms);
                     control_client.start_reader(&input_injector);
                     apply_input_mask_and_exclusive(cur_mask);
                 } else {
@@ -966,31 +988,43 @@ struct PwSession {
             bool need_pipeline_rebuild = false;
 
             auto apply_pending_hot_updates = [&]() {
-                if (!control_client.is_connected()) return;
-                bool do_orient = false, do_mask = false, do_color = false;
+                bool do_orient = false, do_mask = false, do_color = false, do_audio_buf = false;
                 uint8_t orient = 0, mask = 0, gamut = 0, gamma = 0;
-                uint16_t nits = 1000;
+                uint16_t nits = 1000, audio_ms = 45;
                 {
                     std::lock_guard<std::mutex> hlk(hot_mu_);
-                    if (dirty_orientation_) {
-                        do_orient = true;
-                        orient = live_orientation_;
-                        dirty_orientation_ = false;
+                    if (dirty_audio_buffer_) {
+                        do_audio_buf = true;
+                        audio_ms = live_audio_buffer_ms_;
+                        dirty_audio_buffer_ = false;
                     }
-                    if (dirty_input_mask_) {
-                        do_mask = true;
-                        mask = live_input_mask_;
-                        dirty_input_mask_ = false;
-                    }
-                    if (dirty_color_config_) {
-                        do_color = true;
-                        gamut = live_color_gamut_;
-                        gamma = live_gamma_mode_;
-                        nits = live_hdr_max_nits_;
-                        dirty_color_config_ = false;
+                    if (control_client.is_connected()) {
+                        if (dirty_orientation_) {
+                            do_orient = true;
+                            orient = live_orientation_;
+                            dirty_orientation_ = false;
+                        }
+                        if (dirty_input_mask_) {
+                            do_mask = true;
+                            mask = live_input_mask_;
+                            dirty_input_mask_ = false;
+                        }
+                        if (dirty_color_config_) {
+                            do_color = true;
+                            gamut = live_color_gamut_;
+                            gamma = live_gamma_mode_;
+                            nits = live_hdr_max_nits_;
+                            dirty_color_config_ = false;
+                        }
                     }
                 }
                 std::string send_err;
+                if (do_audio_buf) {
+                    audio_streamer.set_buffer_ms(audio_ms);
+                    if (control_client.is_connected()) {
+                        control_client.send_audio_buffer_ms(audio_ms, send_err);
+                    }
+                }
                 if (do_orient) {
                     control_client.send_orientation(orient, send_err);
                 }
@@ -1462,6 +1496,9 @@ PW_CORE_API PwSessionHandle PW_CALL pw_session_create(const PwSessionConfig *cfg
     opt.has_gpu_luid = (cfg->has_gpu_luid != 0);
     opt.gpu_luid.LowPart = cfg->gpu_luid_low;
     opt.gpu_luid.HighPart = cfg->gpu_luid_high;
+    opt.audio_buffer_ms = cfg->audio_buffer_ms != 0
+                              ? static_cast<uint16_t>(std::clamp<int>(cfg->audio_buffer_ms, 15, 300))
+                              : 45u;
 
     return new PwSession(opt, local_cbs);
 }
@@ -1503,6 +1540,11 @@ PW_CORE_API int32_t PW_CALL pw_session_set_color_config(PwSessionHandle session,
                                                         uint16_t hdr_max_nits) {
     if (!session) return PW_ERR_INVALID_ARG;
     return session->set_color_config(color_gamut, gamma_mode, hdr_max_nits);
+}
+
+PW_CORE_API int32_t PW_CALL pw_session_set_audio_buffer_ms(PwSessionHandle session, uint16_t buffer_ms) {
+    if (!session) return PW_ERR_INVALID_ARG;
+    return session->set_audio_buffer_ms(buffer_ms);
 }
 
 PW_CORE_API int32_t PW_CALL pw_bench_encode(const PwBenchEncodeConfig *cfg,

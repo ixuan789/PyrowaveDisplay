@@ -41,6 +41,8 @@ public sealed class DeviceProfile
     public bool SupportsHdr { get; set; }
     public bool? EnableHdr { get; set; }
     public bool EnableAudio { get; set; } = true;
+    // 0..7 -> 20/30/45/65/90/120/160/220 ms (default 2 = 45 ms)
+    public int AudioBufferLevel { get; set; } = 2;
     // 0 = Standard (sRGB / BT.709), 1 = Wide (P3 / BT.2020)
     public int ColorGamutMode { get; set; } = 1;
     // 0 = Standard (sRGB / PQ), 1 = Gamma 2.2 (shadow correction)

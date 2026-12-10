@@ -21,7 +21,10 @@ public readonly record struct LoadEstimate(
     double EstimatedFrameMs,
     double FrameBudgetMs,
     FeasibilityLevel Feasibility,
-    string BottleneckReason);
+    string BottleneckReason,
+    double ReservedUsbMbps = 17.0,
+    double VideoUsbCapMbps = 243.0,
+    bool CappedByUsbHeadroom = false);
 
 /// <summary>
 /// Fitted PyroWave bitrate, logarithmic manual slider mapping, and feasibility model.
@@ -32,6 +35,21 @@ public static class PerformanceModel
     public const double ReferencePixels1080p = 1920.0 * 1080.0;
     public const double MinManualMbps = 10.0;
     public const double MaxManualMbps = 2000.0;
+
+    // Reserved USB link headroom so video bursts never starve PWA1 audio (1.54 Mbps steady PCM + burst margin)
+    // or PWC1 input/control backchannel (~0.2-1 Mbps) on the shared ADB USB bulk pipe.
+    public const double AudioReservedMbps = 16.0;
+    public const double ControlReservedMbps = 1.0;
+
+    public static double GetReservedUsbMbps(bool enableAudio) =>
+        (enableAudio ? AudioReservedMbps : 0.0) + ControlReservedMbps;
+
+    public static double GetVideoUsbBudgetMbps(double usbMaxMbps, bool enableAudio)
+    {
+        double effUsb = usbMaxMbps > 0 ? usbMaxMbps : 260.0;
+        double reserved = GetReservedUsbMbps(enableAudio);
+        return Math.Max(MinManualMbps, effUsb - reserved);
+    }
 
     // 8K 240Hz 4:2:0 SDR = 7680 * 4320 * 240 / 1e6 = 7962.624 MPix/s
     public const double MaxBenchmarkTargetEqMPix = 7962.624;
@@ -72,7 +90,8 @@ public static class PerformanceModel
         int inFlight = 2,
         bool manualBitrate = false,
         double bitrateOffsetPercent = 0.0,
-        double manualBitrateMbps = 150.0)
+        double manualBitrateMbps = 150.0,
+        bool enableAudio = true)
     {
         double pixels = Math.Max(1.0, (double)width * height);
         int safeFps = Math.Max(1, fps);
@@ -83,28 +102,32 @@ public static class PerformanceModel
         double spatialFactor = Math.Pow(pixels / ReferencePixels1080p, -0.06);
         double recMbps = Math.Clamp(BaseBpp420Sdr * rawMPix * spatialFactor * kChroma * kHdr, MinManualMbps, MaxManualMbps);
 
-        double effMbps = manualBitrate
+        double requestedMbps = manualBitrate
             ? Math.Clamp(manualBitrateMbps, MinManualMbps, MaxManualMbps)
             : ApplyOffsetPercent(recMbps, bitrateOffsetPercent);
 
+        double effHostMax = hostMaxEqMPix > 0 ? hostMaxEqMPix : 3600.0;
+        double effClientMax = clientMaxEqMPix > 0 ? clientMaxEqMPix : 1400.0;
+        double effUsbMax = usbMaxMbps > 0 ? usbMaxMbps : 260.0;
+        double reservedUsbMbps = GetReservedUsbMbps(enableAudio);
+        double videoUsbCapMbps = GetVideoUsbBudgetMbps(effUsbMax, enableAudio);
+
+        bool cappedByUsb = requestedMbps > videoUsbCapMbps + 0.5;
+        double effMbps = Math.Min(requestedMbps, videoUsbCapMbps);
         double frameKiB = (effMbps * 1_000_000.0 / 8.0) / safeFps / 1024.0;
 
         double cChroma = chroma444 ? 1.35 : 1.00;
         double cHdr = hdr10 ? 1.15 : 1.00;
         double eqMPix = rawMPix * cChroma * cHdr;
 
-        double effHostMax = hostMaxEqMPix > 0 ? hostMaxEqMPix : 3600.0;
-        double effClientMax = clientMaxEqMPix > 0 ? clientMaxEqMPix : 1400.0;
-        double effUsbMax = usbMaxMbps > 0 ? usbMaxMbps : 260.0;
-
         double hostPct = (eqMPix / effHostMax) * 100.0;
         double clientPct = (eqMPix / effClientMax) * 100.0;
-        double usbPct = (effMbps / effUsbMax) * 100.0;
+        double usbPct = (requestedMbps / videoUsbCapMbps) * 100.0;
 
         double frameBudgetMs = 1000.0 / safeFps;
         double encMs = frameBudgetMs * (eqMPix / effHostMax);
         double decMs = frameBudgetMs * (eqMPix / effClientMax);
-        double usbMs = frameBudgetMs * (effMbps / effUsbMax);
+        double usbMs = frameBudgetMs * (effMbps / videoUsbCapMbps);
         double estFrameMs = inFlight >= 2
             ? Math.Max(encMs + 0.6, Math.Max(usbMs + 0.5, decMs + 0.8))
             : (encMs + usbMs + decMs + 1.0);
@@ -123,7 +146,8 @@ public static class PerformanceModel
         return new LoadEstimate(
             rawMPix, eqMPix, recMbps, effMbps, frameKiB,
             hostPct, clientPct, usbPct,
-            estFrameMs, frameBudgetMs, level, reason);
+            estFrameMs, frameBudgetMs, level, reason,
+            reservedUsbMbps, videoUsbCapMbps, cappedByUsb);
     }
 
     public static double EstimateUsbLinkMbps(string usbSpeed)

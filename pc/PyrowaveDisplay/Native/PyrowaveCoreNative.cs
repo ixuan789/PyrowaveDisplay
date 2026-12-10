@@ -52,7 +52,7 @@ internal enum PwVddBackend : int
 internal static unsafe class PyrowaveCoreNative
 {
     public const string DllName = "pyrowave_core.dll";
-    public const uint ExpectedAbiVersion = 2;
+    public const uint ExpectedAbiVersion = 3;
 
     // ---- 1. Host capability probing ----
 
@@ -194,6 +194,9 @@ internal static unsafe class PyrowaveCoreNative
         public byte HasGpuLuid;
         public uint GpuLuidLow;
         public int GpuLuidHigh;
+        public ushort AudioBufferMs;
+        private ushort _padAudio;
+        private uint _padEnd;
     }
 
     // ---- 3. Benchmarks ----
@@ -210,6 +213,9 @@ internal static unsafe class PyrowaveCoreNative
         private byte _pad0;
         public uint GpuLuidLow;
         public int GpuLuidHigh;
+        public ushort AudioBufferMs;
+        private ushort _padAudio;
+        private uint _padEnd;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -255,6 +261,9 @@ internal static unsafe class PyrowaveCoreNative
         private byte _pad3;
         public uint GpuLuidLow;
         public int GpuLuidHigh;
+        public ushort AudioBufferMs;
+        private ushort _padAudio;
+        private uint _padEnd;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -320,6 +329,9 @@ internal static unsafe class PyrowaveCoreNative
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int pw_session_set_color_config(nint session, byte colorGamut, byte gammaMode, ushort hdrMaxNits);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int pw_session_set_audio_buffer_ms(nint session, ushort bufferMs);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int pw_bench_encode(

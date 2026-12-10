@@ -19,6 +19,7 @@ constexpr uint8_t PWC1_MSG_SET_INPUT_MASK = 0x02;
 constexpr uint8_t PWC1_MSG_DECODE_BENCH_REQ = 0x03;
 constexpr uint8_t PWC1_MSG_SET_EXCLUSIVE_MODE = 0x04;
 constexpr uint8_t PWC1_MSG_SET_COLOR_CONFIG = 0x05;
+constexpr uint8_t PWC1_MSG_SET_AUDIO_BUFFER = 0x06;
 
 constexpr uint8_t PWC1_MSG_TELEMETRY = 0x81;
 constexpr uint8_t PWC1_MSG_INPUT_EVENT = 0x82;
@@ -70,6 +71,9 @@ public:
 
     // Sends 0x05 SET_COLOR_CONFIG (gamut: 0=standard, 1=wide; gamma: 0=standard, 1=2.2; hdr_max_nits).
     bool send_color_config(uint8_t gamut, uint8_t gamma, uint16_t hdr_max_nits, std::string &error_out);
+
+    // Sends 0x06 SET_AUDIO_BUFFER (target audio jitter buffer in ms, clamped 15..300).
+    bool send_audio_buffer_ms(uint16_t buffer_ms, std::string &error_out);
 
     // Synchronous decode benchmark request/response (do not call while reader thread is running).
     bool run_decode_bench(uint16_t width,

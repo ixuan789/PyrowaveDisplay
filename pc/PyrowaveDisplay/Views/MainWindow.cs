@@ -1135,6 +1135,10 @@ internal sealed class MainWindow : Window
         inFlightCombo.SelectedIndex = dev.InFlightIndex;
         inFlightCombo.SelectionChanged += (_, _) => dev.InFlightIndex = inFlightCombo.SelectedIndex;
 
+        var audioBufCombo = AppTheme.CreateComboBox(DeviceViewModel.AudioBufferLabels);
+        audioBufCombo.SelectedIndex = dev.AudioBufferLevel;
+        audioBufCombo.SelectionChanged += (_, _) => dev.AudioBufferLevel = audioBufCombo.SelectedIndex;
+
         var orientCombo = AppTheme.CreateComboBox(DeviceViewModel.OrientationLabels);
         orientCombo.SelectedIndex = dev.OrientationMode;
         orientCombo.SelectionChanged += (_, _) => dev.OrientationMode = orientCombo.SelectedIndex;
@@ -1159,6 +1163,7 @@ internal sealed class MainWindow : Window
             AppTheme.CreateExpanderRow("伽马", "标准传递函数或 Gamma 2.2 暗部阴影校正（实时生效）", gammaCombo),
             AppTheme.CreateExpanderRow("虚拟屏驱动", dev.VddBackendDescription, vddCombo),
             AppTheme.CreateExpanderRow("帧队列", "高刷新率建议 2 帧，60 Hz 建议 1 帧", inFlightCombo),
+            AppTheme.CreateExpanderRow("音频缓冲", "8 档可调：档位越高越抗 USB 满载断音，档位越低延迟越小（实时生效）", audioBufCombo),
             AppTheme.CreateExpanderRow("屏幕方向", "自动跟随设备传感器，或强制锁定四个方向之一（实时生效）", orientCombo),
             AppTheme.CreateExpanderRow("显示名称", "注册到 Windows 显示设置中的设备名称", nameRow),
             AppTheme.CreateExpanderRow("校准画面", "输出彩条与灰阶测试画面", testBtn),
@@ -1235,6 +1240,10 @@ internal sealed class MainWindow : Window
                 case nameof(DeviceViewModel.OrientationMode):
                     if (orientCombo.SelectedIndex != dev.OrientationMode)
                         orientCombo.SelectedIndex = dev.OrientationMode;
+                    break;
+                case nameof(DeviceViewModel.AudioBufferLevel):
+                    if (audioBufCombo.SelectedIndex != dev.AudioBufferLevel)
+                        audioBufCombo.SelectedIndex = dev.AudioBufferLevel;
                     break;
                 case nameof(DeviceViewModel.ColorGamutIndex):
                     if (colorGamutCombo.SelectedIndex != dev.ColorGamutIndex)

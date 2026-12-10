@@ -26,6 +26,7 @@ internal sealed class StreamLaunchOptions
     public int OrientationMode { get; init; }
     public byte InputMask { get; init; } = 15;
     public bool EnableAudio { get; init; } = true;
+    public ushort AudioBufferMs { get; init; } = 45;
     public string? AudioDevice { get; init; }
     public bool TestPattern { get; init; }
     public bool HasGpuLuid { get; init; }
@@ -269,6 +270,18 @@ internal sealed class StreamerService : IDisposable
         }
     }
 
+    public bool TryUpdateAudioBufferMs(ushort bufferMs)
+    {
+        lock (_sessionLock)
+        {
+            if (_sessionHandle == 0) return false;
+            int rc = PyrowaveCoreNative.pw_session_set_audio_buffer_ms(
+                _sessionHandle,
+                (ushort)Math.Clamp(bufferMs, (ushort)15, (ushort)300));
+            return rc == (int)PwErrorCode.Ok;
+        }
+    }
+
     private unsafe (nint Handle, int StartRc) CreateAndStartNative(StreamLaunchOptions opt, string? cleanAudio, string? grabPath)
     {
         byte[]? serialBytes = PyrowaveCoreNative.ToNullTerminatedUtf8(opt.Device.Serial);
@@ -329,7 +342,8 @@ internal sealed class StreamerService : IDisposable
                 GammaMode = (byte)Math.Clamp(opt.GammaMode, 0, 1),
                 HasGpuLuid = (byte)(opt.HasGpuLuid ? 1 : 0),
                 GpuLuidLow = opt.GpuLuidLow,
-                GpuLuidHigh = opt.GpuLuidHigh
+                GpuLuidHigh = opt.GpuLuidHigh,
+                AudioBufferMs = opt.AudioBufferMs
             };
 
             var cbs = new PyrowaveCoreNative.PwSessionCallbacks

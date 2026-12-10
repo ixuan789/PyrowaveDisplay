@@ -32,7 +32,9 @@ public:
 
     // Starts background capture & streaming to host:port.
     // device_filter: optional UTF-8 substring matching FriendlyName (empty = Windows default output).
-    void start(const std::string &host, uint16_t port, const std::string &device_filter, LogFn log_fn = {});
+    // buffer_ms: target jitter buffer in milliseconds (15..300, default 45).
+    void start(const std::string &host, uint16_t port, const std::string &device_filter, LogFn log_fn = {}, uint16_t buffer_ms = 45);
+    void set_buffer_ms(uint16_t buffer_ms);
     void stop();
 
     bool is_streaming() const { return streaming_.load(); }
@@ -50,6 +52,7 @@ private:
 
     std::atomic<bool> stop_{false};
     std::atomic<bool> streaming_{false};
+    std::atomic<uint16_t> buffer_ms_{45};
     std::mutex mu_;
     std::condition_variable cv_;
     uintptr_t active_sock_ = ~uintptr_t(0);

@@ -8,7 +8,7 @@
 #endif
 #define PW_CALL __cdecl
 
-#define PW_CORE_ABI_VERSION 2u
+#define PW_CORE_ABI_VERSION 3u
 
 #ifdef __cplusplus
 extern "C" {
@@ -185,6 +185,9 @@ typedef struct PwSessionConfig {
     uint8_t     has_gpu_luid;       /* 0=auto (primary display GPU), 1=use gpu_luid_* */
     uint32_t    gpu_luid_low;
     int32_t     gpu_luid_high;
+    uint16_t    audio_buffer_ms;    /* 0 = default 45 ms, clamped 15..300 ms */
+    uint16_t    _pad_audio;
+    uint32_t    _pad_end;
 } PwSessionConfig;
 
 PW_CORE_API PwSessionHandle PW_CALL pw_session_create(const PwSessionConfig* cfg, const PwSessionCallbacks* cbs);
@@ -198,6 +201,7 @@ PW_CORE_API int32_t         PW_CALL pw_session_get_state(PwSessionHandle session
 PW_CORE_API int32_t PW_CALL pw_session_set_orientation(PwSessionHandle session, uint8_t orientation);
 PW_CORE_API int32_t PW_CALL pw_session_set_input_mask(PwSessionHandle session, uint8_t input_mask);
 PW_CORE_API int32_t PW_CALL pw_session_set_color_config(PwSessionHandle session, uint8_t color_gamut, uint8_t gamma_mode, uint16_t hdr_max_nits);
+PW_CORE_API int32_t PW_CALL pw_session_set_audio_buffer_ms(PwSessionHandle session, uint16_t buffer_ms);
 
 /* ---- 4. Host encode & device decode benchmarks ---- */
 
