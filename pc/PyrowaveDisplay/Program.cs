@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Threading;
@@ -84,8 +85,9 @@ internal sealed partial class App : Application, IXamlMetadataProvider
         _dispatcher = DispatcherQueue.GetForCurrentThread();
         _vm = new MainViewModel(action => _dispatcher.TryEnqueue(() => action()));
         _vm.PropertyChanged += OnMainViewModelPropertyChanged;
+        _vm.Settings.PropertyChanged += OnSettingsPropertyChanged;
 
-        _tray = new TrayIconService(_dispatcher, ShowOrActivateMainWindow, BuildTrayMenuFlyout);
+        _tray = new TrayIconService(_dispatcher, ShowOrActivateMainWindow, BuildTrayMenuEntries, _vm.Settings.SelectedThemeIndex);
 
         if (_activateEvent is not null)
         {
@@ -115,6 +117,14 @@ internal sealed partial class App : Application, IXamlMetadataProvider
         if (e.PropertyName == nameof(MainViewModel.TrayTooltip) && _vm is not null)
         {
             _tray?.UpdateTooltip(_vm.TrayTooltip);
+        }
+    }
+
+    private void OnSettingsPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(SettingsViewModel.SelectedThemeIndex) && _vm is not null)
+        {
+            _tray?.UpdateTheme(_vm.Settings.SelectedThemeIndex);
         }
     }
 
@@ -177,89 +187,67 @@ internal sealed partial class App : Application, IXamlMetadataProvider
         }
     }
 
-    private MenuFlyout BuildTrayMenuFlyout()
+    private IReadOnlyList<TrayMenuEntry> BuildTrayMenuEntries()
     {
-        var flyout = new MenuFlyout();
-        if (_vm is not null && _vm.Settings.SelectedThemeIndex != 0)
+        var items = new List<TrayMenuEntry>
         {
-            flyout.SystemBackdrop = null;
-        }
-
-        var openItem = new MenuFlyoutItem { Text = "打开 PyrowaveDisplay", Icon = new SymbolIcon(Symbol.OpenPane) };
-        openItem.Click += (_, _) => ShowOrActivateMainWindow();
-        flyout.Items.Add(openItem);
+            TrayMenuEntry.Item("打开 PyrowaveDisplay", ShowOrActivateMainWindow)
+        };
 
         var dev = _vm?.PreferredTrayDevice;
         if (dev is not null)
         {
-            var toggleItem = new MenuFlyoutItem
-            {
-                Text = dev.IsStreaming ? $"断开 {dev.ShortTitle}" : $"连接 {dev.ShortTitle}",
-                Icon = new SymbolIcon(dev.IsStreaming ? Symbol.Stop : Symbol.Play),
-                IsEnabled = dev.ToggleStreamCommand.CanExecute(null)
-            };
-            toggleItem.Click += (_, _) =>
-            {
-                if (dev.ToggleStreamCommand.CanExecute(null))
-                    dev.ToggleStreamCommand.Execute(null);
-            };
-            flyout.Items.Add(toggleItem);
+            items.Add(TrayMenuEntry.Item(
+                dev.IsStreaming ? $"断开 {dev.ShortTitle}" : $"连接 {dev.ShortTitle}",
+                () =>
+                {
+                    if (dev.ToggleStreamCommand.CanExecute(null))
+                        dev.ToggleStreamCommand.Execute(null);
+                },
+                isEnabled: dev.ToggleStreamCommand.CanExecute(null)));
 
-            flyout.Items.Add(new MenuFlyoutSeparator());
+            items.Add(TrayMenuEntry.Separator());
 
-            var resSub = new MenuFlyoutSubItem { Text = "分辨率", Icon = new SymbolIcon(Symbol.FullScreen) };
+            var resChildren = new List<TrayMenuEntry>();
             var resItems = dev.ResolutionItems;
             for (int i = 0; i < resItems.Count; i++)
             {
                 int idx = i;
-                var mi = new ToggleMenuFlyoutItem
-                {
-                    Text = resItems[i],
-                    IsChecked = dev.SelectedResolutionIndex == idx
-                };
-                mi.Click += async (_, _) => await dev.ApplyTrayResolutionAsync(idx);
-                resSub.Items.Add(mi);
+                resChildren.Add(TrayMenuEntry.Item(
+                    resItems[i],
+                    () => _ = dev.ApplyTrayResolutionAsync(idx),
+                    isChecked: dev.SelectedResolutionIndex == idx));
             }
-            flyout.Items.Add(resSub);
+            items.Add(TrayMenuEntry.SubMenu("分辨率", resChildren));
 
-            var fpsSub = new MenuFlyoutSubItem { Text = "刷新率", Icon = new SymbolIcon(Symbol.Sync) };
+            var fpsChildren = new List<TrayMenuEntry>();
             var sortedRates = dev.SortedRefreshRates;
             int activeHz = dev.ActiveRefreshHz;
             for (int i = 0; i < sortedRates.Count; i++)
             {
                 int hz = sortedRates[i];
-                var mi = new ToggleMenuFlyoutItem
-                {
-                    Text = $"{hz} Hz",
-                    IsChecked = activeHz == hz
-                };
-                mi.Click += async (_, _) => await dev.ApplyTrayRefreshRateAsync(hz);
-                fpsSub.Items.Add(mi);
+                fpsChildren.Add(TrayMenuEntry.Item(
+                    $"{hz} Hz",
+                    () => _ = dev.ApplyTrayRefreshRateAsync(hz),
+                    isChecked: activeHz == hz));
             }
-            flyout.Items.Add(fpsSub);
+            items.Add(TrayMenuEntry.SubMenu("刷新率", fpsChildren));
 
-            var orientSub = new MenuFlyoutSubItem { Text = "方向", Icon = new SymbolIcon(Symbol.Rotate) };
+            var orientChildren = new List<TrayMenuEntry>();
             for (int i = 0; i < DeviceViewModel.OrientationLabels.Length; i++)
             {
                 int modeIdx = i;
-                var mi = new ToggleMenuFlyoutItem
-                {
-                    Text = DeviceViewModel.OrientationLabels[i],
-                    IsChecked = dev.OrientationMode == modeIdx
-                };
-                mi.Click += async (_, _) => await dev.ApplyTrayOrientationAsync(modeIdx);
-                orientSub.Items.Add(mi);
+                orientChildren.Add(TrayMenuEntry.Item(
+                    DeviceViewModel.OrientationLabels[i],
+                    () => _ = dev.ApplyTrayOrientationAsync(modeIdx),
+                    isChecked: dev.OrientationMode == modeIdx));
             }
-            flyout.Items.Add(orientSub);
+            items.Add(TrayMenuEntry.SubMenu("方向", orientChildren));
         }
 
-        flyout.Items.Add(new MenuFlyoutSeparator());
-
-        var exitItem = new MenuFlyoutItem { Text = "退出", Icon = new SymbolIcon(Symbol.Cancel) };
-        exitItem.Click += (_, _) => ExitApplication();
-        flyout.Items.Add(exitItem);
-
-        return flyout;
+        items.Add(TrayMenuEntry.Separator());
+        items.Add(TrayMenuEntry.Item("退出", ExitApplication));
+        return items;
     }
 
     private void ExitApplication()
@@ -276,6 +264,7 @@ internal sealed partial class App : Application, IXamlMetadataProvider
         if (_vm is not null)
         {
             _vm.PropertyChanged -= OnMainViewModelPropertyChanged;
+            _vm.Settings.PropertyChanged -= OnSettingsPropertyChanged;
             _vm.Shutdown();
         }
         _tray?.Dispose();

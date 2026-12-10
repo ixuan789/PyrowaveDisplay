@@ -1,22 +1,34 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Dispatching;
-using Microsoft.UI.Windowing;
-using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
 using PyrowaveDisplay.Native;
-using Windows.Foundation;
-using Windows.Graphics;
-using WinRT.Interop;
 
 namespace PyrowaveDisplay.Services;
 
+internal sealed class TrayMenuEntry
+{
+    public bool IsSeparator { get; init; }
+    public string Text { get; init; } = "";
+    public bool IsEnabled { get; init; } = true;
+    public bool IsChecked { get; init; }
+    public Action? OnClick { get; init; }
+    public IReadOnlyList<TrayMenuEntry>? Children { get; init; }
+
+    public static TrayMenuEntry Separator() => new() { IsSeparator = true };
+
+    public static TrayMenuEntry Item(string text, Action onClick, bool isEnabled = true, bool isChecked = false) =>
+        new() { Text = text, OnClick = onClick, IsEnabled = isEnabled, IsChecked = isChecked };
+
+    public static TrayMenuEntry SubMenu(string text, IReadOnlyList<TrayMenuEntry> children, bool isEnabled = true) =>
+        new() { Text = text, Children = children, IsEnabled = isEnabled };
+}
+
 /// <summary>
-/// Native Win32 Shell_NotifyIconW tray icon owned by a pure Win32 HWND_MESSAGE window
-/// (so no hidden off-screen WinUI Window exists to interfere with MainWindow's DPI context).
-/// Loads the real PyrowaveDisplay.ico once, handles Explorer TaskbarCreated recovery, and
-/// shows the WinUI 3 MenuFlyout via an ephemeral transparent host Window at the cursor's live DPI.
+/// Native Win32 Shell_NotifyIconW tray icon using Microsoft's documented TrackPopupMenuEx pattern
+/// (hidden top-level WS_POPUP owner window + SetForegroundWindow + TrackPopupMenuEx + PostMessage WM_NULL).
+/// Automatically handles multi-monitor work areas, taskbar edges, HiDPI scaling, keyboard dismissal,
+/// Explorer TaskbarCreated recovery, and Windows 11 native light/dark menu theming.
 /// </summary>
 internal sealed unsafe class TrayIconService : IDisposable
 {
@@ -24,30 +36,35 @@ internal sealed unsafe class TrayIconService : IDisposable
 
     private readonly DispatcherQueue _dispatcher;
     private readonly Action _onRestore;
-    private readonly Func<MenuFlyout> _buildMenu;
+    private readonly Func<IReadOnlyList<TrayMenuEntry>> _buildMenu;
     private readonly Win32Interop.WndProcDelegate _wndProc;
     private readonly nint _hInstance;
     private readonly string _className;
-    private readonly nint _messageHwnd;
+    private readonly nint _ownerHwnd;
     private readonly uint _taskbarCreatedMsg;
     private readonly nint _hIcon;
     private readonly bool _ownsIcon;
 
     private string _lastTooltip = "PyrowaveDisplay";
     private bool _iconAdded;
+    private bool _menuOpen;
     private bool _disposed;
-    private Window? _activeMenuHost;
 
-    public TrayIconService(DispatcherQueue dispatcher, Action onRestore, Func<MenuFlyout> buildMenu)
+    public TrayIconService(
+        DispatcherQueue dispatcher,
+        Action onRestore,
+        Func<IReadOnlyList<TrayMenuEntry>> buildMenu,
+        int initialThemeMode = 0)
     {
         _dispatcher = dispatcher;
         _onRestore = onRestore;
         _buildMenu = buildMenu;
         _wndProc = MessageWndProc;
         _hInstance = Win32Interop.GetModuleHandleW(null);
-        _className = $"PyrowaveDisplay_TrayMsg_{Environment.ProcessId}_{Guid.NewGuid():N}";
+        _className = $"PyrowaveDisplay_TrayWnd_{Environment.ProcessId}_{Guid.NewGuid():N}";
         _taskbarCreatedMsg = Win32Interop.RegisterWindowMessageW("TaskbarCreated");
 
+        Win32Interop.ApplyWin32MenuTheme(initialThemeMode);
         (_hIcon, _ownsIcon) = Win32Interop.LoadTrayIconHandle();
 
         fixed (char* pClass = _className)
@@ -62,17 +79,29 @@ internal sealed unsafe class TrayIconService : IDisposable
             Win32Interop.RegisterClassExW(&wc);
         }
 
-        _messageHwnd = Win32Interop.CreateWindowExW(
-            0, _className, "PyrowaveDisplayTray", 0,
+        // Hidden top-level WS_POPUP / WS_EX_TOOLWINDOW owner (NOT HWND_MESSAGE):
+        // required by Windows for reliable SetForegroundWindow + TrackPopupMenuEx dismissal
+        // and for receiving TaskbarCreated broadcast messages.
+        _ownerHwnd = Win32Interop.CreateWindowExW(
+            (uint)Win32Interop.WS_EX_TOOLWINDOW,
+            _className,
+            "PyrowaveDisplayTray",
+            Win32Interop.WS_POPUP,
             0, 0, 0, 0,
-            Win32Interop.HWND_MESSAGE, 0, _hInstance, 0);
+            0, 0, _hInstance, 0);
 
         AddTrayIcon();
     }
 
+    public void UpdateTheme(int themeMode)
+    {
+        if (_disposed) return;
+        Win32Interop.ApplyWin32MenuTheme(themeMode);
+    }
+
     private void AddTrayIcon()
     {
-        if (_messageHwnd == 0 || _disposed) return;
+        if (_ownerHwnd == 0 || _disposed) return;
         var nid = CreateNid(_lastTooltip, Win32Interop.NIF_MESSAGE | Win32Interop.NIF_ICON | Win32Interop.NIF_TIP);
         _iconAdded = Win32Interop.Shell_NotifyIconW(Win32Interop.NIM_ADD, &nid);
     }
@@ -90,7 +119,7 @@ internal sealed unsafe class TrayIconService : IDisposable
         var nid = new Win32Interop.NOTIFYICONDATAW
         {
             cbSize = (uint)sizeof(Win32Interop.NOTIFYICONDATAW),
-            hWnd = _messageHwnd,
+            hWnd = _ownerHwnd,
             uID = 1,
             uFlags = flags,
             uCallbackMessage = WM_TRAYICON,
@@ -113,7 +142,7 @@ internal sealed unsafe class TrayIconService : IDisposable
             if (mouseMsg is Win32Interop.WM_RBUTTONUP or Win32Interop.WM_CONTEXTMENU)
             {
                 Win32Interop.GetCursorPos(out var pt);
-                _dispatcher.TryEnqueue(() => ShowWinUiContextMenu(pt.X, pt.Y));
+                _dispatcher.TryEnqueue(() => ShowNativeContextMenu(pt.X, pt.Y));
                 return 0;
             }
         }
@@ -126,101 +155,83 @@ internal sealed unsafe class TrayIconService : IDisposable
         return Win32Interop.DefWindowProcW(hWnd, uMsg, wParam, lParam);
     }
 
-    private void CloseActiveMenuHost()
+    private void ShowNativeContextMenu(int screenX, int screenY)
     {
-        var old = _activeMenuHost;
-        _activeMenuHost = null;
-        if (old is not null)
+        if (_disposed || _menuOpen || _ownerHwnd == 0) return;
+        _menuOpen = true;
+        nint hMenu = 0;
+        try
         {
-            try { old.Close(); } catch { }
+            var entries = _buildMenu();
+            hMenu = Win32Interop.CreatePopupMenu();
+            if (hMenu == 0) return;
+
+            var actions = new Dictionary<uint, Action>();
+            uint nextCmdId = 1001;
+            PopulateMenu(hMenu, entries, actions, ref nextCmdId);
+
+            // Official Microsoft Shell_NotifyIcon / TrackPopupMenuEx pattern:
+            // 1. Bring owner window to foreground so clicking outside dismisses the menu.
+            Win32Interop.SetForegroundWindow(_ownerHwnd);
+
+            uint alignFlag = Win32Interop.GetSystemMetrics(Win32Interop.SM_MENUDROPALIGNMENT) != 0
+                ? Win32Interop.TPM_RIGHTALIGN
+                : Win32Interop.TPM_LEFTALIGN;
+            uint flags = Win32Interop.TPM_RIGHTBUTTON | Win32Interop.TPM_RETURNCMD | Win32Interop.TPM_NONOTIFY | alignFlag;
+
+            // 2. Let Windows OS compute exact multi-monitor / taskbar-aware placement.
+            uint chosenId = Win32Interop.TrackPopupMenuEx(hMenu, flags, screenX, screenY, _ownerHwnd, 0);
+
+            // 3. Post WM_NULL to clear Windows shell focus state so the next right-click works cleanly.
+            Win32Interop.PostMessageW(_ownerHwnd, Win32Interop.WM_NULL, 0, 0);
+
+            if (chosenId != 0 && actions.TryGetValue(chosenId, out var handler))
+            {
+                handler();
+            }
+        }
+        catch { }
+        finally
+        {
+            if (hMenu != 0) Win32Interop.DestroyMenu(hMenu);
+            _menuOpen = false;
         }
     }
 
-    private void ShowWinUiContextMenu(int screenX, int screenY)
+    private static void PopulateMenu(
+        nint hMenu,
+        IReadOnlyList<TrayMenuEntry> entries,
+        Dictionary<uint, Action> actions,
+        ref uint nextCmdId)
     {
-        if (_disposed) return;
-        try
+        foreach (var entry in entries)
         {
-            CloseActiveMenuHost();
-
-            double scale = 1.0;
-            var hMon = Win32Interop.MonitorFromPoint(
-                new Win32Interop.POINT { X = screenX, Y = screenY },
-                Win32Interop.MONITOR_DEFAULTTONEAREST);
-            if (hMon != 0 &&
-                Win32Interop.GetDpiForMonitor(hMon, Win32Interop.MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 &&
-                dpiX > 0)
+            if (entry.IsSeparator)
             {
-                scale = dpiX / 96.0;
+                Win32Interop.AppendMenuW(hMenu, Win32Interop.MF_SEPARATOR, 0, null);
+                continue;
             }
 
-            int estMenuWidthPx = (int)Math.Ceiling(220 * scale);
-            var area = DisplayArea.GetFromPoint(new PointInt32(screenX, screenY), DisplayAreaFallback.Primary);
-            int anchorX = screenX;
-            int anchorY = screenY;
-            if (area is not null)
+            if (entry.Children is not null)
             {
-                int maxX = area.WorkArea.X + Math.Max(0, area.WorkArea.Width - estMenuWidthPx);
-                anchorX = Math.Clamp(screenX, area.WorkArea.X, maxX);
-                anchorY = Math.Clamp(screenY, area.WorkArea.Y, area.WorkArea.Y + area.WorkArea.Height);
+                nint hSub = Win32Interop.CreatePopupMenu();
+                if (hSub == 0) continue;
+                PopulateMenu(hSub, entry.Children, actions, ref nextCmdId);
+                uint subFlags = Win32Interop.MF_POPUP | Win32Interop.MF_STRING;
+                if (!entry.IsEnabled || entry.Children.Count == 0) subFlags |= Win32Interop.MF_GRAYED;
+                Win32Interop.AppendMenuW(hMenu, subFlags, (nuint)hSub, entry.Text);
+                continue;
             }
 
-            var root = new Grid { Width = 1, Height = 1, Background = null };
-            var host = new Window { Content = root };
-            _activeMenuHost = host;
-
-            if (host.AppWindow.Presenter is OverlappedPresenter p)
+            uint id = nextCmdId++;
+            uint itemFlags = Win32Interop.MF_STRING;
+            if (!entry.IsEnabled) itemFlags |= Win32Interop.MF_GRAYED;
+            if (entry.IsChecked) itemFlags |= Win32Interop.MF_CHECKED;
+            Win32Interop.AppendMenuW(hMenu, itemFlags, id, entry.Text);
+            if (entry.OnClick is not null)
             {
-                p.SetBorderAndTitleBar(false, false);
-                p.IsResizable = false;
-                p.IsMaximizable = false;
-                p.IsMinimizable = false;
-                p.IsAlwaysOnTop = true;
+                actions[id] = entry.OnClick;
             }
-            host.AppWindow.IsShownInSwitchers = false;
-
-            var hostHwnd = WindowNative.GetWindowHandle(host);
-            var ex = Win32Interop.GetWindowLongPtr(hostHwnd, Win32Interop.GWL_EXSTYLE);
-            Win32Interop.SetWindowLongPtr(hostHwnd, Win32Interop.GWL_EXSTYLE, ex | Win32Interop.WS_EX_TOOLWINDOW | Win32Interop.WS_EX_LAYERED);
-            Win32Interop.SetLayeredWindowAttributes(hostHwnd, 0, 0, Win32Interop.LWA_ALPHA);
-            int corner = Win32Interop.DWMWCP_DONOTROUND;
-            Win32Interop.DwmSetWindowAttribute(hostHwnd, Win32Interop.DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
-
-            // Position the 1x1 invisible anchor directly on the cursor's monitor before activating,
-            // so XamlRoot initializes at that monitor's live DPI.
-            Win32Interop.SetWindowPos(hostHwnd, Win32Interop.HWND_TOPMOST, anchorX, anchorY, 1, 1, Win32Interop.SWP_SHOWWINDOW);
-
-            bool shown = false;
-            root.Loaded += (_, _) =>
-            {
-                if (shown || _disposed || !ReferenceEquals(_activeMenuHost, host) || root.XamlRoot is null)
-                    return;
-                shown = true;
-
-                Win32Interop.SetWindowPos(hostHwnd, Win32Interop.HWND_TOPMOST, anchorX, anchorY, 1, 1, Win32Interop.SWP_SHOWWINDOW);
-                Win32Interop.SetForegroundWindow(hostHwnd);
-
-                var flyout = _buildMenu();
-                flyout.Closed += (_, _) =>
-                {
-                    if (ReferenceEquals(_activeMenuHost, host))
-                    {
-                        _activeMenuHost = null;
-                    }
-                    try { host.Close(); } catch { }
-                };
-                flyout.ShowAt(root, new FlyoutShowOptions
-                {
-                    Position = new Point(0, 0),
-                    Placement = FlyoutPlacementMode.TopEdgeAlignedLeft
-                });
-            };
-
-            host.Activate();
-        }
-        catch
-        {
-            CloseActiveMenuHost();
         }
     }
 
@@ -228,16 +239,15 @@ internal sealed unsafe class TrayIconService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        CloseActiveMenuHost();
         if (_iconAdded)
         {
             var nid = CreateNid("", 0);
             Win32Interop.Shell_NotifyIconW(Win32Interop.NIM_DELETE, &nid);
             _iconAdded = false;
         }
-        if (_messageHwnd != 0)
+        if (_ownerHwnd != 0)
         {
-            Win32Interop.DestroyWindow(_messageHwnd);
+            Win32Interop.DestroyWindow(_ownerHwnd);
             Win32Interop.UnregisterClassW(_className, _hInstance);
         }
         if (_ownsIcon && _hIcon != 0)

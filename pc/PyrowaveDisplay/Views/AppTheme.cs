@@ -83,6 +83,23 @@ internal static class AppTheme
             resources[KeyCardDesc] = cardDesc;
         }
 
+        // Fix WinUI 3 MicaBackdrop transparent ComboBox popup:
+        // Default ComboBoxDropDownBackground maps to AcrylicInAppFillColorDefaultBrush which samples
+        // the transparent XAML root behind Mica. Override with solid Fluent 2 flyout surface brushes.
+        static void SetComboDropDownTheme(ResourceDictionary resources, string themeKey, Color bg, Color border)
+        {
+            if (!resources.ThemeDictionaries.TryGetValue(themeKey, out var obj) || obj is not ResourceDictionary dict)
+            {
+                dict = new ResourceDictionary();
+                resources.ThemeDictionaries[themeKey] = dict;
+            }
+            dict["ComboBoxDropDownBackground"] = new SolidColorBrush(bg);
+            dict["ComboBoxDropDownBorderBrush"] = new SolidColorBrush(border);
+        }
+        SetComboDropDownTheme(resources, "Dark", Color.FromArgb(255, 44, 44, 44), Color.FromArgb(255, 68, 68, 68));
+        SetComboDropDownTheme(resources, "Default", Color.FromArgb(255, 44, 44, 44), Color.FromArgb(255, 68, 68, 68));
+        SetComboDropDownTheme(resources, "Light", Color.FromArgb(255, 249, 249, 249), Color.FromArgb(255, 224, 224, 224));
+
         var combo = DeriveStyle(resources, typeof(ComboBox), "DefaultComboBoxStyle");
         if (combo is not null)
         {

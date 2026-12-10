@@ -427,6 +427,22 @@ internal static unsafe class Win32Interop
     private static extern int SHGetStockIconInfo(uint siid, uint uFlags, ref SHSTOCKICONINFO psii);
 
     // user32
+    public const uint WM_NULL = 0x0000;
+    public const uint WS_POPUP = 0x80000000;
+    public const int SM_MENUDROPALIGNMENT = 40;
+
+    public const uint MF_STRING = 0x00000000;
+    public const uint MF_GRAYED = 0x00000001;
+    public const uint MF_CHECKED = 0x00000008;
+    public const uint MF_POPUP = 0x00000010;
+    public const uint MF_SEPARATOR = 0x00000800;
+
+    public const uint TPM_LEFTALIGN = 0x0000;
+    public const uint TPM_RIGHTALIGN = 0x0008;
+    public const uint TPM_RIGHTBUTTON = 0x0002;
+    public const uint TPM_NONOTIFY = 0x0080;
+    public const uint TPM_RETURNCMD = 0x0100;
+
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);
 
@@ -486,6 +502,57 @@ internal static unsafe class Win32Interop
 
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
     public static extern nint SetWindowLongPtr(nint hWnd, int nIndex, nint dwNewLong);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessageW(nint hWnd, uint Msg, nint wParam, nint lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern nint CreatePopupMenu();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool AppendMenuW(nint hMenu, uint uFlags, nuint uIDNewItem, string? lpNewItem);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool DestroyMenu(nint hMenu);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint TrackPopupMenuEx(nint hMenu, uint uFlags, int x, int y, nint hwnd, nint lptpm);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint LoadLibraryW(string lpLibFileName);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern nint GetProcAddress(nint hModule, nint procOrdinal);
+
+    /// <summary>
+    /// Configures native Win32 HMENU dark/light theme via uxtheme.dll (Windows 10 1903+ / Windows 11).
+    /// themeMode: 0 = follow system (AllowDark), 1 = force light, 2 = force dark.
+    /// </summary>
+    public static void ApplyWin32MenuTheme(int themeMode)
+    {
+        try
+        {
+            nint hUx = LoadLibraryW("uxtheme.dll");
+            if (hUx == 0) return;
+            nint pSetMode = GetProcAddress(hUx, (nint)135); // SetPreferredAppMode
+            nint pFlush = GetProcAddress(hUx, (nint)136);   // FlushMenuThemes
+            if (pSetMode != 0)
+            {
+                int preferred = themeMode switch
+                {
+                    1 => 3, // ForceLight
+                    2 => 2, // ForceDark
+                    _ => 1  // AllowDark (follow system)
+                };
+                ((delegate* unmanaged[Stdcall]<int, int>)pSetMode)(preferred);
+            }
+            if (pFlush != 0)
+            {
+                ((delegate* unmanaged[Stdcall]<void>)pFlush)();
+            }
+        }
+        catch { }
+    }
 
     // shell32 / shcore / dwmapi / comctl32
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]

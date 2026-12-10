@@ -291,10 +291,74 @@ bool compile_shader(const char *src, const char *target, ComPtr<ID3DBlob> &blob,
     return true;
 }
 
+// Queries the OS primary monitor (Windows Settings "显示器 1" / DISPLAY_DEVICE_PRIMARY_DEVICE)
+// and its true WDDM CCD adapter LUID ("已连接到 <GPU>"), unaffected by per-app DXGI GPU overrides.
+void query_windows_primary_display(std::wstring &primary_gdi_out, LUID &ccd_luid_out, bool &has_ccd_luid_out) {
+    primary_gdi_out.clear();
+    ccd_luid_out = {};
+    has_ccd_luid_out = false;
+
+    for (DWORD i = 0;; i++) {
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) break;
+        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
+            (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) {
+            primary_gdi_out = dd.DeviceName;
+            break;
+        }
+    }
+
+    UINT32 path_count = 0, mode_count = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS || path_count == 0) {
+        return;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return;
+    }
+
+    for (UINT32 i = 0; i < path_count; i++) {
+        const auto &p = paths[i];
+        bool is_primary = false;
+
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+        src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src_name.header.size = sizeof(src_name);
+        src_name.header.adapterId = p.sourceInfo.adapterId;
+        src_name.header.id = p.sourceInfo.id;
+        std::wstring gdi;
+        if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS && src_name.viewGdiDeviceName[0] != L'\0') {
+            gdi = src_name.viewGdiDeviceName;
+        }
+
+        if (!primary_gdi_out.empty() && !gdi.empty()) {
+            is_primary = (_wcsicmp(gdi.c_str(), primary_gdi_out.c_str()) == 0);
+        } else if (p.sourceInfo.modeInfoIdx < mode_count &&
+                   modes[p.sourceInfo.modeInfoIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+            const auto &pos = modes[p.sourceInfo.modeInfoIdx].sourceMode.position;
+            is_primary = (pos.x == 0 && pos.y == 0);
+        }
+
+        if (is_primary) {
+            if (primary_gdi_out.empty() && !gdi.empty()) primary_gdi_out = gdi;
+            ccd_luid_out = p.sourceInfo.adapterId;
+            has_ccd_luid_out = true;
+            break;
+        }
+    }
+}
+
 } // namespace
 
 std::vector<DisplayInfo> enumerate_displays() {
     std::vector<DisplayInfo> result;
+    std::wstring primary_gdi;
+    LUID ccd_primary_luid{};
+    bool has_ccd_primary_luid = false;
+    query_windows_primary_display(primary_gdi, ccd_primary_luid, has_ccd_primary_luid);
+
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return result;
 
@@ -320,7 +384,9 @@ std::vector<DisplayInfo> enumerate_displays() {
             info.top = od.DesktopCoordinates.top;
             info.width = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
             info.height = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
-            info.primary = (info.left == 0 && info.top == 0);
+            info.primary = !primary_gdi.empty()
+                               ? (_wcsicmp(od.DeviceName, primary_gdi.c_str()) == 0)
+                               : (info.left == 0 && info.top == 0);
             ComPtr<IDXGIOutput6> output6;
             if (SUCCEEDED(output.As(&output6))) {
                 DXGI_OUTPUT_DESC1 od1{};
@@ -347,6 +413,11 @@ std::vector<DisplayInfo> enumerate_displays() {
 std::vector<GpuAdapterInfo> enumerate_gpu_adapters() {
     std::vector<GpuAdapterInfo> result;
     std::vector<GpuAdapterInfo> software_fallback;
+    std::wstring primary_gdi;
+    LUID ccd_primary_luid{};
+    bool has_ccd_primary_luid = false;
+    query_windows_primary_display(primary_gdi, ccd_primary_luid, has_ccd_primary_luid);
+
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return result;
 
@@ -418,23 +489,47 @@ std::vector<GpuAdapterInfo> enumerate_gpu_adapters() {
         info.device_id = ad.DeviceId;
         info.dedicated_vram_bytes = static_cast<uint64_t>(ad.DedicatedVideoMemory);
 
+        bool dxgi_owns_primary = false;
         for (UINT o = 0;; o++) {
             ComPtr<IDXGIOutput> output;
             if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND) break;
             DXGI_OUTPUT_DESC od{};
             if (SUCCEEDED(output->GetDesc(&od)) && od.AttachedToDesktop) {
                 info.output_count++;
-                if (od.DesktopCoordinates.left == 0 && od.DesktopCoordinates.top == 0) {
-                    info.has_primary_display = true;
-                }
+                bool is_prim = !primary_gdi.empty()
+                                   ? (_wcsicmp(od.DeviceName, primary_gdi.c_str()) == 0)
+                                   : (od.DesktopCoordinates.left == 0 && od.DesktopCoordinates.top == 0);
+                if (is_prim) dxgi_owns_primary = true;
             }
         }
+        info.has_primary_display = dxgi_owns_primary;
         target_list.push_back(std::move(info));
     }
 
     if (result.empty()) {
         result = std::move(software_fallback);
     }
+
+    // Prefer the true WDDM CCD adapter that physically drives Windows Settings "显示器 1"
+    // ("已连接到 <GPU>"), overriding DXGI per-app GPU preference reordering when applicable.
+    // If the primary display is an IDD virtual adapter, ccd_primary_luid won't match a physical GPU
+    // and we preserve the DXGI render-adapter match from above.
+    if (has_ccd_primary_luid) {
+        bool ccd_matched = false;
+        for (const auto &g : result) {
+            if (g.luid.LowPart == ccd_primary_luid.LowPart && g.luid.HighPart == ccd_primary_luid.HighPart) {
+                ccd_matched = true;
+                break;
+            }
+        }
+        if (ccd_matched) {
+            for (auto &g : result) {
+                g.has_primary_display =
+                    (g.luid.LowPart == ccd_primary_luid.LowPart && g.luid.HighPart == ccd_primary_luid.HighPart);
+            }
+        }
+    }
+
     for (size_t i = 0; i < result.size(); i++) {
         result[i].index = static_cast<int>(i);
     }

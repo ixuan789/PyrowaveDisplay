@@ -452,6 +452,16 @@ struct PwSession {
             log(PW_LOG_WARN, "指定的显卡 LUID 未在当前 DXGI 适配器中找到，回退自动选择。");
         }
         if (!has_target_gpu) {
+            for (const auto &g : gpu_adapters) {
+                if (g.has_primary_display) {
+                    target_gpu_luid = g.luid;
+                    target_gpu_name = wide_to_utf8(g.name);
+                    has_target_gpu = true;
+                    break;
+                }
+            }
+        }
+        if (!has_target_gpu) {
             if (!initial_displays.empty()) {
                 target_gpu_luid = initial_displays[0].adapter_luid;
                 target_gpu_name = wide_to_utf8(initial_displays[0].adapter_name);
