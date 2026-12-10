@@ -25,6 +25,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     private readonly AdbDeviceTracker _tracker = new();
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly Dictionary<string, DeviceViewModel> _deviceCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _currentSessionLogs = new(128);
     private readonly AsyncRelayCommand _refreshCommand;
 
     private DeviceRegistryFile _registry = new();
@@ -236,6 +237,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     public event Action<DeviceViewModel, TelemetrySample>? LiveTelemetrySampled;
     public event Action<DeviceViewModel>? TelemetryResetRequested;
     public event Action? DeviceListRebuilt;
+    public event Action<DeviceViewModel, string, string>? StreamFailureReported;
     public Func<DeviceViewModel, Task<MissingApkPromptChoice>>? PromptMissingApkAsync { get; set; }
 
     internal void DispatchToUi(Action action) => _dispatchToUi(action);
@@ -387,6 +389,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         }
 
         dev.IsBusy = true;
+        _currentSessionLogs.Clear();
 
         var opt = dev.BuildLaunchOptions(Settings.SelectedAudioDeviceName, testPattern, Settings.SelectedGpuAdapter);
         var (ok, msg) = await _streamer.StartAsync(opt);
@@ -405,6 +408,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
             dev.ResetTelemetryStatus(overrideSubtitle: msg);
             TrayTooltip = "PyrowaveDisplay";
             Settings.AppendLog($"启动投屏失败 ({dev.ShortTitle})：{msg}");
+            StreamFailureReported?.Invoke(dev, msg, string.Join("\n", _currentSessionLogs));
         }
     }
 
@@ -587,7 +591,12 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         _dispatchToUi(() => OnLiveTelemetry(sample));
 
     private void OnStreamerLog(string line) =>
-        _dispatchToUi(() => Settings.AppendLog(line));
+        _dispatchToUi(() =>
+        {
+            if (_currentSessionLogs.Count >= 120) _currentSessionLogs.RemoveAt(0);
+            _currentSessionLogs.Add(line);
+            Settings.AppendLog(line);
+        });
 
     private void OnStreamerStateChanged(string serial, PwSessionState state, int errorCode, string message) =>
         _dispatchToUi(() => HandleSessionStateChanged(serial, state, errorCode, message));
@@ -631,6 +640,12 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
                 dev.ResetTelemetryStatus(overrideSubtitle: subtitle);
                 TelemetryResetRequested?.Invoke(dev);
                 TrayTooltip = "PyrowaveDisplay";
+                bool isFailure = state == PwSessionState.Error ||
+                                 (state == PwSessionState.Stopped && errorCode == (int)PwErrorCode.NotConnected);
+                if (isFailure)
+                {
+                    StreamFailureReported?.Invoke(dev, subtitle ?? message, string.Join("\n", _currentSessionLogs));
+                }
                 break;
         }
     }

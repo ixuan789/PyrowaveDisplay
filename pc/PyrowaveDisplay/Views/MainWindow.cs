@@ -63,6 +63,7 @@ internal sealed class MainWindow : Window
     private bool _suppressNavSelection;
     private bool _suppressBannerEvents;
     private bool _isSettingsPageOpen;
+    private bool _isTroubleshootDialogOpen;
     private bool _isClosed;
 
     private Action? _detachPageBindings;
@@ -321,6 +322,7 @@ internal sealed class MainWindow : Window
         _vm.Settings.PropertyChanged += OnGlobalSettingsChanged;
         _vm.LiveTelemetrySampled += OnLiveTelemetrySampled;
         _vm.TelemetryResetRequested += OnTelemetryResetRequested;
+        _vm.StreamFailureReported += OnStreamFailureReported;
         _vm.PromptMissingApkAsync = ShowMissingApkDialogAsync;
 
         Closed += (_, _) => OnWindowClosed();
@@ -419,6 +421,55 @@ internal sealed class MainWindow : Window
             _vm.Settings.AppendLog,
             () => _vm.StopStreamingAsync(),
             _requestAppExit);
+    }
+
+    private void CopyDiagnosticsToClipboard()
+    {
+        try
+        {
+            var dp = new Windows.ApplicationModel.DataTransfer.DataPackage();
+            dp.SetText(_vm.Settings.DiagnosticsTopology + "\n\n--- DEBUG LOGS ---\n" + _vm.Settings.DiagnosticsLogs);
+            Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dp);
+        }
+        catch { }
+    }
+
+    private void OnStreamFailureReported(DeviceViewModel dev, string message, string sessionLogs)
+    {
+        _ = ShowStreamTroubleshootDialogAsync(dev, message, sessionLogs);
+    }
+
+    private async Task ShowStreamTroubleshootDialogAsync(DeviceViewModel dev, string message, string sessionLogs)
+    {
+        if (_isClosed || _isTroubleshootDialogOpen || _rootGrid.XamlRoot is null || !AppWindow.IsVisible)
+            return;
+
+        _isTroubleshootDialogOpen = true;
+        try
+        {
+            var action = await StreamTroubleshootDialog.ShowAsync(
+                _rootGrid.XamlRoot,
+                dev.ShortTitle,
+                message,
+                sessionLogs,
+                CopyDiagnosticsToClipboard);
+
+            if (action == StreamFailureAction.OpenSettings && !_isClosed)
+            {
+                _suppressNavSelection = true;
+                _nav.SelectedItem = _nav.SettingsItem;
+                _suppressNavSelection = false;
+                ShowSettingsPage();
+            }
+        }
+        catch
+        {
+            // Ignore if another ContentDialog is currently active on this XamlRoot
+        }
+        finally
+        {
+            _isTroubleshootDialogOpen = false;
+        }
     }
 
     private void SyncDriverBanners()
@@ -554,6 +605,7 @@ internal sealed class MainWindow : Window
         _vm.Settings.PropertyChanged -= OnGlobalSettingsChanged;
         _vm.LiveTelemetrySampled -= OnLiveTelemetrySampled;
         _vm.TelemetryResetRequested -= OnTelemetryResetRequested;
+        _vm.StreamFailureReported -= OnStreamFailureReported;
         if (_vm.PromptMissingApkAsync == ShowMissingApkDialogAsync)
         {
             _vm.PromptMissingApkAsync = null;
