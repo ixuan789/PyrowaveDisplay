@@ -121,7 +121,49 @@ public sealed class DeviceRegistryFile
     public bool AutoStartElevated { get; set; }
     public bool AutoStartHeadless { get; set; }
     public bool MinimizeToTray { get; set; } = true;
+    public bool AutoCheckUpdates { get; set; } = true;
+    // 0 = GitHub Official, 1 = ghfast.top mirror
+    public int UpdateChannel { get; set; } = 0;
     public List<DeviceProfile> Devices { get; set; } = [];
+}
+
+public sealed class GitHubReleaseDto
+{
+    [JsonPropertyName("tag_name")]
+    public string TagName { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("body")]
+    public string Body { get; set; } = "";
+
+    [JsonPropertyName("html_url")]
+    public string HtmlUrl { get; set; } = "";
+
+    [JsonPropertyName("published_at")]
+    public string PublishedAt { get; set; } = "";
+
+    [JsonPropertyName("draft")]
+    public bool Draft { get; set; }
+
+    [JsonPropertyName("prerelease")]
+    public bool Prerelease { get; set; }
+
+    [JsonPropertyName("assets")]
+    public List<GitHubReleaseAssetDto> Assets { get; set; } = [];
+}
+
+public sealed class GitHubReleaseAssetDto
+{
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("size")]
+    public long Size { get; set; }
+
+    [JsonPropertyName("browser_download_url")]
+    public string BrowserDownloadUrl { get; set; } = "";
 }
 
 /// <summary>
@@ -169,6 +211,8 @@ public sealed class HostEnvironmentInfo
 [JsonSerializable(typeof(DeviceRegistryFile))]
 [JsonSerializable(typeof(DeviceProfile))]
 [JsonSerializable(typeof(ResolutionPreset))]
+[JsonSerializable(typeof(GitHubReleaseDto))]
+[JsonSerializable(typeof(GitHubReleaseAssetDto))]
 internal sealed partial class AppJsonContext : JsonSerializerContext
 {
 }

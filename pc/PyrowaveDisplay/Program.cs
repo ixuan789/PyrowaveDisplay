@@ -145,7 +145,7 @@ internal sealed partial class App : Application, IXamlMetadataProvider
             // so the WinUI 3 Application message loop never drops to zero windows and exits.
         }
 
-        var win = new MainWindow(_vm);
+        var win = new MainWindow(_vm, ExitApplication);
         var staleToClose = _window;
         _window = win;
 

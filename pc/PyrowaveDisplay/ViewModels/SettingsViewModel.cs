@@ -11,6 +11,7 @@ namespace PyrowaveDisplay.ViewModels;
 internal sealed class SettingsViewModel : ObservableObject
 {
     public static readonly string[] ThemeLabels = ["跟随系统", "浅色", "深色"];
+    public static readonly string[] UpdateChannelLabels = ["GitHub 官方", "ghfast.top 镜像加速"];
 
     private readonly MainViewModel _main;
     private readonly Queue<string> _logLines = new(500);
@@ -24,6 +25,8 @@ internal sealed class SettingsViewModel : ObservableObject
     private int _selectedAudioIndex;
     private int _selectedThemeIndex;
     private bool _isAutoStartBusy;
+    private bool _isCheckingUpdate;
+    private UpdateCheckResult? _latestUpdateResult;
     private string _diagnosticsTopology = "";
     private string _diagnosticsLogs = "";
 
@@ -36,6 +39,7 @@ internal sealed class SettingsViewModel : ObservableObject
     public IReadOnlyList<string> GpuDeviceItems => _gpuDeviceItems;
     public IReadOnlyList<string> AudioDeviceItems => _audioDeviceItems;
     public IReadOnlyList<string> ThemeItems => ThemeLabels;
+    public IReadOnlyList<string> UpdateChannelItems => UpdateChannelLabels;
 
     public int SelectedGpuIndex
     {
@@ -118,6 +122,76 @@ internal sealed class SettingsViewModel : ObservableObject
         }
     }
 
+    public string AppVersionText => UpdateService.DisplayVersion;
+
+    public bool AutoCheckUpdates
+    {
+        get => _registry.AutoCheckUpdates;
+        set
+        {
+            if (_registry.AutoCheckUpdates == value) return;
+            _registry.AutoCheckUpdates = value;
+            OnPropertyChanged();
+            _main.SaveRegistry();
+            AppendLog($"启动时自动检查更新：{(value ? "开" : "关")}");
+        }
+    }
+
+    public int SelectedUpdateChannelIndex
+    {
+        get => Math.Clamp(_registry.UpdateChannel, 0, UpdateChannelLabels.Length - 1);
+        set
+        {
+            int clamped = Math.Clamp(value, 0, UpdateChannelLabels.Length - 1);
+            if (_registry.UpdateChannel == clamped) return;
+            _registry.UpdateChannel = clamped;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(SelectedUpdateChannel));
+            _main.SaveRegistry();
+            AppendLog($"更新渠道已切换：{UpdateChannelLabels[clamped]}");
+        }
+    }
+
+    public UpdateChannel SelectedUpdateChannel => (UpdateChannel)SelectedUpdateChannelIndex;
+
+    public bool IsCheckingUpdate
+    {
+        get => _isCheckingUpdate;
+        private set
+        {
+            if (!SetProperty(ref _isCheckingUpdate, value)) return;
+            OnPropertyChanged(nameof(UpdateStatusSummary));
+            OnPropertyChanged(nameof(UpdateActionButtonText));
+        }
+    }
+
+    public UpdateCheckResult? LatestUpdateResult => _latestUpdateResult;
+
+    public bool HasAvailableUpdate => _latestUpdateResult is { Success: true, HasUpdate: true };
+
+    public string UpdateStatusSummary
+    {
+        get
+        {
+            if (_isCheckingUpdate) return "正在从 GitHub 检查更新...";
+            if (_latestUpdateResult is null) return $"当前版本 {UpdateService.DisplayVersion}";
+            if (!_latestUpdateResult.Success) return _latestUpdateResult.ErrorMessage;
+            if (_latestUpdateResult.HasUpdate)
+                return $"发现新版本 {_latestUpdateResult.LatestDisplayVersion}（当前 {UpdateService.DisplayVersion}）";
+            return $"当前已是最新版本（{UpdateService.DisplayVersion}）";
+        }
+    }
+
+    public string UpdateActionButtonText
+    {
+        get
+        {
+            if (_isCheckingUpdate) return "检查中...";
+            if (HasAvailableUpdate) return $"更新到 {_latestUpdateResult!.LatestDisplayVersion}";
+            return "检查更新";
+        }
+    }
+
     public string HostEncodeButtonText => _registry.HostMaxEncodeEqMPix > 0 ? "查看 / 重测" : "开始测试";
 
     public string HostEncodeSummary => _registry.HostMaxEncodeEqMPix > 0
@@ -166,7 +240,10 @@ internal sealed class SettingsViewModel : ObservableObject
         _audioDeviceItems = items;
         if (_selectedAudioIndex >= _audioDeviceItems.Count) _selectedAudioIndex = 0;
 
-        var diagLines = new List<string>();
+        var diagLines = new List<string>
+        {
+            $"版本: PyrowaveDisplay {UpdateService.DisplayVersion}"
+        };
         if (!string.IsNullOrEmpty(hostEnv.CoreDllStatus))
             diagLines.Add($"核心引擎: {hostEnv.CoreDllStatus}");
         if (hostEnv.GpuAdapters.Count > 0)
@@ -189,8 +266,61 @@ internal sealed class SettingsViewModel : ObservableObject
         OnPropertyChanged(nameof(AutoStartElevated));
         OnPropertyChanged(nameof(AutoStartHeadless));
         OnPropertyChanged(nameof(MinimizeToTray));
+        OnPropertyChanged(nameof(AutoCheckUpdates));
+        OnPropertyChanged(nameof(SelectedUpdateChannelIndex));
+        OnPropertyChanged(nameof(SelectedUpdateChannel));
         NotifyHostBenchmarkUpdated();
     }
+
+    public async Task<UpdateCheckResult?> CheckForUpdateAsync(bool isAutomatic)
+    {
+        if (_isCheckingUpdate) return _latestUpdateResult;
+        IsCheckingUpdate = true;
+        var channel = SelectedUpdateChannel;
+        if (!isAutomatic)
+            AppendLog($"正在检查更新（当前 {UpdateService.DisplayVersion}，渠道：{UpdateService.GetChannelDisplayName(channel)}）...");
+
+        try
+        {
+            var result = await UpdateService.CheckForUpdateAsync(channel);
+            if (!isAutomatic || result.HasUpdate)
+            {
+                _latestUpdateResult = result;
+            }
+            else if (result.Success)
+            {
+                _latestUpdateResult = result;
+            }
+
+            OnPropertyChanged(nameof(LatestUpdateResult));
+            OnPropertyChanged(nameof(HasAvailableUpdate));
+            OnPropertyChanged(nameof(UpdateStatusSummary));
+            OnPropertyChanged(nameof(UpdateActionButtonText));
+            _main.NotifyUpdateStateChanged(resetDismissed: !isAutomatic && result.HasUpdate);
+
+            if (result.Success)
+            {
+                if (result.HasUpdate)
+                    AppendLog($"发现新版本：{result.LatestDisplayVersion}（{result.HtmlUrl}）");
+                else if (!isAutomatic)
+                    AppendLog($"检查更新完成：当前 {UpdateService.DisplayVersion} 已是最新版本（GitHub 最新：{result.LatestDisplayVersion}）");
+            }
+            else
+            {
+                AppendLog(isAutomatic
+                    ? $"[自动更新检查] {result.ErrorMessage}"
+                    : $"检查更新失败：{result.ErrorMessage}");
+            }
+
+            return result;
+        }
+        finally
+        {
+            IsCheckingUpdate = false;
+        }
+    }
+
+    public void OpenGitHubReleases() => UpdateService.OpenUrl(UpdateService.ReleasesPageUrl);
 
     public void NotifyHostBenchmarkUpdated()
     {

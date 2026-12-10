@@ -35,6 +35,8 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     private string _trayTooltip = "PyrowaveDisplay";
     private bool _dismissedSteamAudioWarning;
     private bool _dismissedVirtualPtpWarning;
+    private bool _dismissedUpdateBanner;
+    private bool _startupUpdateCheckStarted;
     private DriverKind? _installingDriver;
     private string? _sudoVdaBannerNote;
     private string? _steamAudioBannerNote;
@@ -84,10 +86,18 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         ?? SavedDevices.FirstOrDefault();
 
     public bool HasHostProbed => _hostEnv.HasProbed;
+    public bool IsStreaming => _streamer.IsStreaming;
     public bool IsSudoVdaReady => _hostEnv.SudoVdaReady;
     public bool ShowSudoVdaErrorBanner => _hostEnv.HasProbed && _hostEnv.CoreDllAvailable && !_hostEnv.SudoVdaReady;
     public bool ShowSteamAudioWarningBanner => _hostEnv.HasProbed && _hostEnv.CoreDllAvailable && !_hostEnv.SteamAudioInstalled && !_dismissedSteamAudioWarning;
     public bool ShowVirtualPtpWarningBanner => _hostEnv.HasProbed && _hostEnv.CoreDllAvailable && !_hostEnv.VirtualPtpInstalled && !_dismissedVirtualPtpWarning;
+    public bool ShowUpdateBanner => Settings.HasAvailableUpdate && !_dismissedUpdateBanner;
+    public string UpdateBannerTitle => Settings.LatestUpdateResult is { HasUpdate: true } u
+        ? $"发现新版本 {u.LatestDisplayVersion}"
+        : "发现新版本";
+    public string UpdateBannerMessage => Settings.LatestUpdateResult is { HasUpdate: true } u
+        ? $"当前版本 {UpdateService.DisplayVersion}，可更新至 {u.LatestDisplayVersion}。"
+        : "";
     public DriverKind? InstallingDriver => _installingDriver;
     public bool IsAnyDriverInstalling => _installingDriver is not null;
 
@@ -122,6 +132,21 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         if (_dismissedVirtualPtpWarning) return;
         _dismissedVirtualPtpWarning = true;
         OnPropertyChanged(nameof(ShowVirtualPtpWarningBanner));
+    }
+
+    public void DismissUpdateBanner()
+    {
+        if (_dismissedUpdateBanner) return;
+        _dismissedUpdateBanner = true;
+        OnPropertyChanged(nameof(ShowUpdateBanner));
+    }
+
+    internal void NotifyUpdateStateChanged(bool resetDismissed = false)
+    {
+        if (resetDismissed) _dismissedUpdateBanner = false;
+        OnPropertyChanged(nameof(ShowUpdateBanner));
+        OnPropertyChanged(nameof(UpdateBannerTitle));
+        OnPropertyChanged(nameof(UpdateBannerMessage));
     }
 
     public async Task InstallDriverAsync(DriverKind kind)
@@ -251,11 +276,31 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
             {
                 await TryHeadlessAutoConnectAsync();
             }
+
+            if (isStartup && !_startupUpdateCheckStarted)
+            {
+                _startupUpdateCheckStarted = true;
+                if (_registry.AutoCheckUpdates)
+                {
+                    _ = RunStartupUpdateCheckAsync();
+                }
+            }
         }
         finally
         {
             _refreshGate.Release();
         }
+    }
+
+    private async Task RunStartupUpdateCheckAsync()
+    {
+        try
+        {
+            await Task.Delay(2500);
+            if (_disposed || !_registry.AutoCheckUpdates) return;
+            await Settings.CheckForUpdateAsync(isAutomatic: true);
+        }
+        catch { }
     }
 
     public async Task TryHeadlessAutoConnectAsync()

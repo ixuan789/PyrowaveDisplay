@@ -40,15 +40,18 @@ internal sealed class MainWindow : Window
     private static readonly SolidColorBrush s_whiteBrush = new(Colors.White);
 
     private readonly MainViewModel _vm;
+    private readonly Action _requestAppExit;
     private readonly Grid _rootGrid;
     private readonly NavigationView _nav;
     private readonly Grid _bannerHost;
     private readonly InfoBar _sudoVdaBanner;
     private readonly InfoBar _steamAudioBanner;
     private readonly InfoBar _virtualPtpBanner;
+    private readonly InfoBar _updateBanner;
     private readonly Button _installSudoVdaBtn;
     private readonly Button _installSteamAudioBtn;
     private readonly Button _installVirtualPtpBtn;
+    private readonly Button _viewUpdateBtn;
     private readonly ScrollViewer _contentScroll;
     private readonly Dictionary<string, (NavigationViewItem Item, DeviceViewModel Vm, PropertyChangedEventHandler Handler)> _sidebarItems = new();
     private readonly nint _hwnd;
@@ -66,9 +69,10 @@ internal sealed class MainWindow : Window
     private DeviceViewModel? _displayedDevice;
     private PerformanceMonitorPanel? _perfMonitor;
 
-    public MainWindow(MainViewModel vm)
+    public MainWindow(MainViewModel vm, Action? requestAppExit = null)
     {
         _vm = vm;
+        _requestAppExit = requestAppExit ?? (() => Close());
 
         Title = "PyrowaveDisplay";
         SystemBackdrop = new MicaBackdrop();
@@ -163,6 +167,32 @@ internal sealed class MainWindow : Window
             if (!_suppressBannerEvents) _vm.DismissVirtualPtpWarning();
         };
 
+        _viewUpdateBtn = new Button
+        {
+            Content = "查看更新",
+            Padding = new Thickness(12, 5, 14, 6),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        AppTheme.ApplyAccentButton(_viewUpdateBtn);
+        _viewUpdateBtn.Click += async (_, _) =>
+        {
+            if (_vm.Settings.LatestUpdateResult is { HasUpdate: true } update)
+                await ShowUpdateDialogAsync(update);
+        };
+        _updateBanner = new InfoBar
+        {
+            Severity = InfoBarSeverity.Informational,
+            Title = _vm.UpdateBannerTitle,
+            Message = _vm.UpdateBannerMessage,
+            IsClosable = true,
+            IsOpen = false,
+            ActionButton = _viewUpdateBtn
+        };
+        _updateBanner.Closed += (_, _) =>
+        {
+            if (!_suppressBannerEvents) _vm.DismissUpdateBanner();
+        };
+
         var bannerStack = new StackPanel
         {
             Spacing = 6,
@@ -171,6 +201,7 @@ internal sealed class MainWindow : Window
         bannerStack.Children.Add(_sudoVdaBanner);
         bannerStack.Children.Add(_steamAudioBanner);
         bannerStack.Children.Add(_virtualPtpBanner);
+        bannerStack.Children.Add(_updateBanner);
 
         _bannerHost = new Grid
         {
@@ -367,10 +398,27 @@ internal sealed class MainWindow : Window
             or nameof(MainViewModel.IsAnyDriverInstalling)
             or nameof(MainViewModel.SudoVdaBannerMessage)
             or nameof(MainViewModel.SteamAudioBannerMessage)
-            or nameof(MainViewModel.VirtualPtpBannerMessage))
+            or nameof(MainViewModel.VirtualPtpBannerMessage)
+            or nameof(MainViewModel.ShowUpdateBanner)
+            or nameof(MainViewModel.UpdateBannerTitle)
+            or nameof(MainViewModel.UpdateBannerMessage))
         {
             SyncDriverBanners();
         }
+    }
+
+    private async Task ShowUpdateDialogAsync(UpdateCheckResult update)
+    {
+        if (_isClosed || _rootGrid.XamlRoot is null) return;
+        await UpdateDialog.ShowAsync(
+            _rootGrid.XamlRoot,
+            update,
+            _vm.IsStreaming,
+            _vm.Settings.SelectedUpdateChannel,
+            ch => _vm.Settings.SelectedUpdateChannelIndex = (int)ch,
+            _vm.Settings.AppendLog,
+            () => _vm.StopStreamingAsync(),
+            _requestAppExit);
     }
 
     private void SyncDriverBanners()
@@ -382,6 +430,7 @@ internal sealed class MainWindow : Window
             bool showSudo = _vm.ShowSudoVdaErrorBanner;
             bool showSteam = _vm.ShowSteamAudioWarningBanner;
             bool showPtp = _vm.ShowVirtualPtpWarningBanner;
+            bool showUpdate = _vm.ShowUpdateBanner;
 
             _sudoVdaBanner.Message = _vm.SudoVdaBannerMessage;
             _sudoVdaBanner.IsOpen = showSudo;
@@ -394,6 +443,11 @@ internal sealed class MainWindow : Window
             _virtualPtpBanner.Message = _vm.VirtualPtpBannerMessage;
             _virtualPtpBanner.IsOpen = showPtp;
             _virtualPtpBanner.Visibility = showPtp ? Visibility.Visible : Visibility.Collapsed;
+
+            _updateBanner.Title = _vm.UpdateBannerTitle;
+            _updateBanner.Message = _vm.UpdateBannerMessage;
+            _updateBanner.IsOpen = showUpdate;
+            _updateBanner.Visibility = showUpdate ? Visibility.Visible : Visibility.Collapsed;
 
             bool anyBusy = _vm.IsAnyDriverInstalling;
             var installing = _vm.InstallingDriver;
@@ -413,7 +467,7 @@ internal sealed class MainWindow : Window
                 installing == DriverKind.VirtualPtp ? "正在安装..." : "安装触控板驱动",
                 isBusy: installing == DriverKind.VirtualPtp);
 
-            _bannerHost.Visibility = (showSudo || showSteam || showPtp)
+            _bannerHost.Visibility = (showSudo || showSteam || showPtp || showUpdate)
                 ? Visibility.Visible
                 : Visibility.Collapsed;
         }
@@ -1366,6 +1420,70 @@ internal sealed class MainWindow : Window
             "查看本机显卡、显示拓扑、驱动状态与详细调试日志",
             diagStack));
 
+        page.Children.Add(AppTheme.CreateSectionHeader("关于与更新"));
+
+        var updateBtn = new Button
+        {
+            Content = settings.UpdateActionButtonText,
+            Width = AppTheme.ControlWidth,
+            IsEnabled = !settings.IsCheckingUpdate
+        };
+        if (settings.HasAvailableUpdate) AppTheme.ApplyAccentButton(updateBtn);
+        updateBtn.Click += async (_, _) =>
+        {
+            if (settings.HasAvailableUpdate && settings.LatestUpdateResult is { HasUpdate: true } cached)
+            {
+                await ShowUpdateDialogAsync(cached);
+                return;
+            }
+            var res = await settings.CheckForUpdateAsync(isAutomatic: false);
+            if (res is { Success: true, HasUpdate: true })
+            {
+                await ShowUpdateDialogAsync(res);
+            }
+        };
+        page.Children.Add(AppTheme.CreateSettingsCard(
+            Symbol.Sync,
+            $"PyrowaveDisplay {settings.AppVersionText}",
+            settings.UpdateStatusSummary,
+            updateBtn,
+            out var updateStatusDesc));
+
+        bool suppressUpdateChannel = false;
+        var updateChannelCombo = AppTheme.CreateComboBox(settings.UpdateChannelItems.ToArray());
+        updateChannelCombo.SelectedIndex = Math.Clamp(settings.SelectedUpdateChannelIndex, 0, Math.Max(0, updateChannelCombo.Items.Count - 1));
+        updateChannelCombo.SelectionChanged += (_, _) =>
+        {
+            if (suppressUpdateChannel) return;
+            settings.SelectedUpdateChannelIndex = updateChannelCombo.SelectedIndex;
+        };
+        page.Children.Add(AppTheme.CreateSettingsCard(
+            Symbol.Download,
+            "更新渠道",
+            "选择下载更新包所使用的渠道（国内网络建议使用 ghfast.top 镜像加速）",
+            updateChannelCombo));
+
+        bool suppressAutoUpdate = false;
+        var autoUpdateToggle = AppTheme.CreateToggle(isOn: settings.AutoCheckUpdates);
+        autoUpdateToggle.Toggled += (_, _) =>
+        {
+            if (suppressAutoUpdate) return;
+            settings.AutoCheckUpdates = autoUpdateToggle.IsOn;
+        };
+        page.Children.Add(AppTheme.CreateSettingsCard(
+            Symbol.Globe,
+            "启动时自动检查更新",
+            "在启动应用时通过 GitHub Releases 检查新版本",
+            autoUpdateToggle));
+
+        var releasesBtn = new Button { Content = "打开 Release 页面", Width = AppTheme.ControlWidth };
+        releasesBtn.Click += (_, _) => settings.OpenGitHubReleases();
+        page.Children.Add(AppTheme.CreateSettingsCard(
+            Symbol.Link,
+            "项目与发行版",
+            UpdateService.RepoUrl,
+            releasesBtn));
+
         PropertyChangedEventHandler settingsHandler = (_, e) =>
         {
             switch (e.PropertyName)
@@ -1405,6 +1523,28 @@ internal sealed class MainWindow : Window
                     break;
                 case nameof(SettingsViewModel.DiagnosticsLogs):
                     logText.Text = settings.DiagnosticsLogs;
+                    break;
+                case nameof(SettingsViewModel.IsCheckingUpdate):
+                case nameof(SettingsViewModel.HasAvailableUpdate):
+                case nameof(SettingsViewModel.UpdateActionButtonText):
+                case nameof(SettingsViewModel.UpdateStatusSummary):
+                    updateBtn.IsEnabled = !settings.IsCheckingUpdate;
+                    updateBtn.Content = settings.UpdateActionButtonText;
+                    updateStatusDesc.Text = settings.UpdateStatusSummary;
+                    if (settings.HasAvailableUpdate)
+                        AppTheme.ApplyAccentButton(updateBtn);
+                    else
+                        updateBtn.ClearValue(FrameworkElement.StyleProperty);
+                    break;
+                case nameof(SettingsViewModel.AutoCheckUpdates):
+                    suppressAutoUpdate = true;
+                    autoUpdateToggle.IsOn = settings.AutoCheckUpdates;
+                    suppressAutoUpdate = false;
+                    break;
+                case nameof(SettingsViewModel.SelectedUpdateChannelIndex):
+                    suppressUpdateChannel = true;
+                    updateChannelCombo.SelectedIndex = Math.Clamp(settings.SelectedUpdateChannelIndex, 0, Math.Max(0, updateChannelCombo.Items.Count - 1));
+                    suppressUpdateChannel = false;
                     break;
             }
         };
