@@ -236,10 +236,55 @@ internal static class AppTheme
         btn.Content = row;
     }
 
+    private static readonly SolidColorBrush s_comboDarkBg = new(Color.FromArgb(255, 44, 44, 44));
+    private static readonly SolidColorBrush s_comboDarkBorder = new(Color.FromArgb(255, 72, 72, 72));
+    private static readonly SolidColorBrush s_comboLightBg = new(Color.FromArgb(255, 249, 249, 249));
+    private static readonly SolidColorBrush s_comboLightBorder = new(Color.FromArgb(255, 218, 218, 218));
+
+    private static Border? FindPopupBorder(DependencyObject? root)
+    {
+        if (root is null) return null;
+        if (root is Border b && b.Name == "PopupBorder") return b;
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var found = FindPopupBorder(VisualTreeHelper.GetChild(root, i));
+            if (found is not null) return found;
+        }
+        return null;
+    }
+
+    private static void ApplyOpaqueComboPopup(ComboBox cb)
+    {
+        try
+        {
+            if (cb.XamlRoot is null) return;
+            bool isLight = cb.ActualTheme == ElementTheme.Light;
+            var bg = isLight ? s_comboLightBg : s_comboDarkBg;
+            var border = isLight ? s_comboLightBorder : s_comboDarkBorder;
+            foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(cb.XamlRoot))
+            {
+                var pb = FindPopupBorder(popup.Child);
+                if (pb is not null)
+                {
+                    popup.SystemBackdrop = null;
+                    pb.Background = bg;
+                    pb.BorderBrush = border;
+                }
+            }
+        }
+        catch { }
+    }
+
     public static ComboBox CreateComboBox(params string[] items)
     {
         var cb = new ComboBox { Width = ControlWidth, VerticalAlignment = VerticalAlignment.Center };
         if (GetStyle(KeySettingsCombo) is Style s) cb.Style = s;
+        cb.DropDownOpened += (_, _) =>
+        {
+            ApplyOpaqueComboPopup(cb);
+            cb.DispatcherQueue?.TryEnqueue(() => ApplyOpaqueComboPopup(cb));
+        };
         foreach (var item in items) cb.Items.Add(item);
         if (items.Length > 0) cb.SelectedIndex = 0;
         return cb;
