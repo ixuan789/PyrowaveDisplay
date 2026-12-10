@@ -133,6 +133,10 @@ public static class PerformanceModel
             usbSpeed.Contains("super-speed-plus", StringComparison.OrdinalIgnoreCase)) return 3200.0;
         if (usbSpeed.Contains("3.", StringComparison.OrdinalIgnoreCase) ||
             usbSpeed.Contains("super-speed", StringComparison.OrdinalIgnoreCase)) return 1800.0;
+        if (usbSpeed.Contains("1.1", StringComparison.OrdinalIgnoreCase) ||
+            usbSpeed.Contains("1.0", StringComparison.OrdinalIgnoreCase) ||
+            usbSpeed.Contains("full-speed", StringComparison.OrdinalIgnoreCase) ||
+            usbSpeed.Contains("low-speed", StringComparison.OrdinalIgnoreCase)) return 8.0;
         return 260.0;
     }
 

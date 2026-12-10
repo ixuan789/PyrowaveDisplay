@@ -39,6 +39,9 @@ internal sealed class DeviceViewModel : ObservableObject
     private bool _isStreaming;
     private bool _isTestPattern;
     private bool _isBusy;
+    private bool _isInstallingApk;
+    private bool _dismissedOutdatedApkBanner;
+    private string? _apkBannerNote;
     private bool _hasPendingChanges;
     private string _statusSubtitle = "";
     private string _perfMonitorSummary = "连接后查看本机编码、USB 链路、设备解码延迟与实时码率曲线";
@@ -67,13 +70,13 @@ internal sealed class DeviceViewModel : ObservableObject
         {
             HasPendingChanges = false;
             await _main.StartStreamingAsync(this, testPattern: false);
-        }, () => IsConnected && !IsBusy);
+        }, () => IsConnected && !IsBusy && !IsInstallingApk);
         _toggleBitrateModeCommand = new RelayCommand(ToggleBitrateMode);
         _sendTestPatternCommand = new AsyncRelayCommand(async () =>
         {
             _main.Settings.AppendLog($"发送校准测试图 -> {ShortTitle}");
             await _main.StartStreamingAsync(this, testPattern: true);
-        }, () => IsConnected && !IsBusy);
+        }, () => IsConnected && !IsBusy && !IsInstallingApk);
         _saveDisplayNameCommand = new RelayCommand(SaveDisplayName);
         _removeDeviceCommand = new RelayCommand(() => _main.RemoveDevice(this));
 
@@ -164,13 +167,149 @@ internal sealed class DeviceViewModel : ObservableObject
         }
     }
 
-    public bool CanConnect => IsConnected && !IsBusy;
-    public bool CanRunWizard => !IsStreaming && !IsBusy;
+    public bool IsInstallingApk
+    {
+        get => _isInstallingApk;
+        private set
+        {
+            if (SetProperty(ref _isInstallingApk, value))
+            {
+                OnPropertyChanged(nameof(StatusTitle));
+                OnPropertyChanged(nameof(CanConnect));
+                OnPropertyChanged(nameof(CanRunWizard));
+                OnPropertyChanged(nameof(ApkBannerButtonText));
+                NotifyCommands();
+            }
+        }
+    }
+
+    public bool ClientApkInstalled => Model.ClientApkInstalled;
+    public bool IsClientApkOutdated => Model.ClientApkInstalled && Model.ClientApkVersionCode < DeviceProbeService.BundledApkVersionCode;
+    public bool ApkBannerVisible => IsConnected && (!ClientApkInstalled || (IsClientApkOutdated && !_dismissedOutdatedApkBanner));
+    public bool ApkBannerIsWarning => !ClientApkInstalled;
+
+    public string ApkBannerTitle => !ClientApkInstalled
+        ? "设备尚未安装 Pyrowave 客户端"
+        : "检测到客户端可更新";
+
+    public string ApkBannerMessage
+    {
+        get
+        {
+            if (!string.IsNullOrEmpty(_apkBannerNote)) return _apkBannerNote;
+            if (!ClientApkInstalled)
+                return $"请先在设备上安装 Android 接收端客户端（v{DeviceProbeService.BundledApkVersionName}），否则无法建立投屏连接。";
+            return $"设备当前客户端为 v{Model.ClientApkVersionName}，内置版本为 v{DeviceProbeService.BundledApkVersionName}，建议更新以获得最佳兼容性。";
+        }
+    }
+
+    public string ApkBannerButtonText => IsInstallingApk
+        ? "正在安装..."
+        : (!ClientApkInstalled ? "一键安装客户端" : "更新客户端");
+
+    public void DismissOutdatedApkBanner()
+    {
+        if (_dismissedOutdatedApkBanner) return;
+        _dismissedOutdatedApkBanner = true;
+        OnPropertyChanged(nameof(ApkBannerVisible));
+    }
+
+    public void ApplyApkProbeResult(bool installed, string verName, int verCode)
+    {
+        Model.ClientApkInstalled = installed;
+        Model.ClientApkVersionName = verName;
+        Model.ClientApkVersionCode = verCode;
+        if (installed && verCode >= DeviceProbeService.BundledApkVersionCode)
+        {
+            _apkBannerNote = null;
+        }
+        _main.SaveRegistry();
+        NotifyApkStateChanged();
+        RecalculateEstimate();
+    }
+
+    public async Task<(bool Success, string Message)> InstallClientApkAsync()
+    {
+        if (!IsConnected)
+            return (false, "设备未连接");
+        if (IsInstallingApk)
+            return (false, "正在安装客户端");
+
+        string apkPath = DeviceProbeService.FindBundledApk();
+        if (string.IsNullOrEmpty(apkPath))
+        {
+            const string err = "未在程序目录找到 usb-display-debug.apk";
+            _apkBannerNote = $"安装失败：{err}";
+            NotifyApkStateChanged();
+            _main.Settings.AppendLog($"安装客户端失败 ({ShortTitle})：{err}");
+            return (false, err);
+        }
+
+        IsInstallingApk = true;
+        _apkBannerNote = "正在通过 ADB 推送并安装客户端，如手机弹出安装确认请在设备上允许...";
+        NotifyApkStateChanged();
+        _main.Settings.AppendLog($"正在为 {ShortTitle} 安装客户端...");
+
+        try
+        {
+            var (ok, msg) = await DeviceProbeService.InstallOrUpdateApkAsync(
+                Serial,
+                apkPath,
+                status => _main.DispatchToUi(() =>
+                {
+                    _apkBannerNote = status;
+                    OnPropertyChanged(nameof(ApkBannerMessage));
+                }));
+
+            if (ok)
+            {
+                var (installed, verName, verCode) = await DeviceProbeService.ProbeApkVersionAsync(Serial);
+                if (!installed)
+                {
+                    installed = true;
+                    verName = DeviceProbeService.BundledApkVersionName;
+                    verCode = DeviceProbeService.BundledApkVersionCode;
+                }
+                _apkBannerNote = null;
+                ApplyApkProbeResult(installed, verName, verCode);
+                _main.Settings.AppendLog($"{ShortTitle} 客户端安装成功 (v{Model.ClientApkVersionName})");
+                return (true, $"安装成功 (v{Model.ClientApkVersionName})");
+            }
+            else
+            {
+                _apkBannerNote = $"安装失败：{msg}";
+                NotifyApkStateChanged();
+                _main.Settings.AppendLog($"{ShortTitle} 客户端安装失败：{msg}");
+                return (false, msg);
+            }
+        }
+        finally
+        {
+            IsInstallingApk = false;
+            NotifyApkStateChanged();
+        }
+    }
+
+    private void NotifyApkStateChanged()
+    {
+        OnPropertyChanged(nameof(ClientApkInstalled));
+        OnPropertyChanged(nameof(IsClientApkOutdated));
+        OnPropertyChanged(nameof(ApkBannerVisible));
+        OnPropertyChanged(nameof(ApkBannerIsWarning));
+        OnPropertyChanged(nameof(ApkBannerTitle));
+        OnPropertyChanged(nameof(ApkBannerMessage));
+        OnPropertyChanged(nameof(ApkBannerButtonText));
+        OnPropertyChanged(nameof(WizardButtonText));
+    }
+
+    public bool CanConnect => IsConnected && !IsBusy && !IsInstallingApk;
+    public bool CanRunWizard => !IsStreaming && !IsBusy && !IsInstallingApk;
 
     public string StatusTitle
     {
         get
         {
+            if (IsInstallingApk) return "正在安装客户端...";
             if (IsBusy && !IsStreaming) return "正在连接...";
             if (!IsConnected) return "未连接";
             if (IsStreaming) return IsTestPattern ? "正在输出测试图" : "正在投屏";
@@ -708,7 +847,11 @@ internal sealed class DeviceViewModel : ObservableObject
         OnPropertyChanged(nameof(SelectedResolutionIndex));
         OnPropertyChanged(nameof(SelectedRefreshIndex));
         OnPropertyChanged(nameof(DeviceArchiveDescription));
-        OnPropertyChanged(nameof(WizardButtonText));
+        if (ClientApkInstalled && !IsClientApkOutdated)
+        {
+            _apkBannerNote = null;
+        }
+        NotifyApkStateChanged();
         if (!IsStreaming)
         {
             StatusSubtitle = BuildIdleSubtitle();

@@ -11,6 +11,13 @@ using PyrowaveDisplay.Services;
 
 namespace PyrowaveDisplay.ViewModels;
 
+internal enum MissingApkPromptChoice
+{
+    Cancel,
+    InstallAndConnect,
+    OpenWizard
+}
+
 internal sealed class MainViewModel : ObservableObject, IDisposable
 {
     private readonly Action<Action> _dispatchToUi;
@@ -204,6 +211,9 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     public event Action<DeviceViewModel, TelemetrySample>? LiveTelemetrySampled;
     public event Action<DeviceViewModel>? TelemetryResetRequested;
     public event Action? DeviceListRebuilt;
+    public Func<DeviceViewModel, Task<MissingApkPromptChoice>>? PromptMissingApkAsync { get; set; }
+
+    internal void DispatchToUi(Action action) => _dispatchToUi(action);
 
     public void SaveRegistry() => ProfileHelper.SaveRegistry(_registry);
 
@@ -283,6 +293,45 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
             Settings.AppendLog($"无法启动投屏：{dev.ShortTitle} 未连接");
             return;
         }
+
+        if (dev.IsBusy || dev.IsInstallingApk) return;
+
+        if (!dev.ClientApkInstalled)
+        {
+            dev.IsBusy = true;
+            var (installed, verName, verCode) = await DeviceProbeService.ProbeApkVersionAsync(dev.Serial);
+            dev.ApplyApkProbeResult(installed, verName, verCode);
+            dev.IsBusy = false;
+
+            if (!dev.IsConnected) return;
+
+            if (!dev.ClientApkInstalled)
+            {
+                if (PromptMissingApkAsync is not null)
+                {
+                    var choice = await PromptMissingApkAsync(dev);
+                    if (choice != MissingApkPromptChoice.InstallAndConnect)
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    Settings.AppendLog($"检测到 {dev.ShortTitle} 未安装客户端，尝试通过 ADB 自动安装...");
+                }
+
+                if (!dev.IsConnected) return;
+
+                var (instOk, instMsg) = await dev.InstallClientApkAsync();
+                if (!instOk)
+                {
+                    dev.ResetTelemetryStatus(overrideSubtitle: $"客户端安装失败：{instMsg}");
+                    return;
+                }
+            }
+        }
+
+        if (!dev.IsConnected) return;
 
         if (_streamingSerial is not null &&
             !string.Equals(_streamingSerial, dev.Serial, StringComparison.OrdinalIgnoreCase) &&

@@ -16,8 +16,8 @@ namespace PyrowaveDisplay.Services;
 
 internal static partial class DeviceProbeService
 {
-    public const string BundledApkVersionName = "1.2";
-    public const int BundledApkVersionCode = 3;
+    public const string BundledApkVersionName = "1.3";
+    public const int BundledApkVersionCode = 4;
 
     [GeneratedRegex(@"versionCode=(\d+)")]
     private static partial Regex VersionCodeRegex();
@@ -336,9 +336,12 @@ internal static partial class DeviceProbeService
             }
         }
 
+        var hostUsbSpeeds = await Task.Run(Win32Interop.ProbeUsbDeviceSpeedsBySerial).ConfigureAwait(false);
+
         foreach (var serial in serials)
         {
-            var probed = await ProbeSingleDeviceAsync(serial).ConfigureAwait(false);
+            hostUsbSpeeds.TryGetValue(serial, out var hostSpeed);
+            var probed = await ProbeSingleDeviceAsync(serial, hostSpeed).ConfigureAwait(false);
             if (probed is null) continue;
 
             var existing = registry.Devices.FirstOrDefault(d =>
@@ -381,14 +384,16 @@ internal static partial class DeviceProbeService
         return registry.Devices;
     }
 
-    private static async Task<DeviceProfile?> ProbeSingleDeviceAsync(string serial)
+    private static async Task<DeviceProfile?> ProbeSingleDeviceAsync(
+        string serial,
+        Win32Interop.UsbConnectionSpeed hostUsbSpeed = Win32Interop.UsbConnectionSpeed.Unknown)
     {
         var cmd = $"-s \"{serial}\" shell \"" +
                   "echo MARKET=$(getprop ro.product.marketname); " +
                   "echo MODEL=$(getprop ro.product.model); " +
                   "echo BRAND=$(getprop ro.product.manufacturer); " +
                   "echo ANDROID=$(getprop ro.build.version.release); " +
-                  "echo SPEED=$(cat /sys/class/udc/*/current_speed 2>/dev/null | head -n 1); " +
+                  "for f in /sys/class/udc/*/current_speed; do s=$(cat \\\"$f\\\" 2>/dev/null); case \\\"$s\\\" in super-speed*|high-speed*|full-speed*|low-speed*) echo SPEED=$s; break;; esac; done; " +
                   "wm size; wm density; " +
                   "dumpsys package org.pyrowave.usbdisplay | grep -E 'versionCode=|versionName=' | head -n 2; " +
                   "dumpsys display | grep -E 'DisplayModeRecord|desiredMaxLuminance|mHdrCapabilities|mBrightnessLevelsNits' | head -n 14\"";
@@ -500,13 +505,7 @@ internal static partial class DeviceProbeService
         bool supportsHdr = hdrFormats.Count > 0;
         if (supportsHdr && maxNits < 400) maxNits = 800;
 
-        string usbLabel = speed switch
-        {
-            "super-speed-plus" => "USB 3.2 (10+ Gbps)",
-            "super-speed" => "USB 3.x (5 Gbps)",
-            "high-speed" => "USB 2.0 (480 Mbps)",
-            _ => string.IsNullOrEmpty(speed) ? "USB 已连接" : speed
-        };
+        string usbLabel = FormatUsbSpeedLabel(hostUsbSpeed, speed);
 
         return new DeviceProfile
         {
@@ -534,5 +533,29 @@ internal static partial class DeviceProbeService
             ClientApkVersionCode = apkVerCode,
             Resolutions = ProfileHelper.BuildResolutions(landW, landH)
         };
+    }
+
+    private static string FormatUsbSpeedLabel(Win32Interop.UsbConnectionSpeed hostSpeed, string androidUdcSpeed)
+    {
+        if (hostSpeed != Win32Interop.UsbConnectionSpeed.Unknown)
+        {
+            return hostSpeed switch
+            {
+                Win32Interop.UsbConnectionSpeed.SuperSpeedPlus => "USB 3.2 (10+ Gbps)",
+                Win32Interop.UsbConnectionSpeed.SuperSpeed => "USB 3.x (5 Gbps)",
+                Win32Interop.UsbConnectionSpeed.HighSpeed => "USB 2.0 (480 Mbps)",
+                Win32Interop.UsbConnectionSpeed.FullSpeed => "USB 1.1 (12 Mbps)",
+                Win32Interop.UsbConnectionSpeed.LowSpeed => "USB 1.0 (1.5 Mbps)",
+                _ => "USB 已连接"
+            };
+        }
+
+        string s = androidUdcSpeed.Trim();
+        if (s.StartsWith("super-speed-plus", StringComparison.OrdinalIgnoreCase)) return "USB 3.2 (10+ Gbps)";
+        if (s.StartsWith("super-speed", StringComparison.OrdinalIgnoreCase)) return "USB 3.x (5 Gbps)";
+        if (s.StartsWith("high-speed", StringComparison.OrdinalIgnoreCase)) return "USB 2.0 (480 Mbps)";
+        if (s.StartsWith("full-speed", StringComparison.OrdinalIgnoreCase)) return "USB 1.1 (12 Mbps)";
+        if (s.StartsWith("low-speed", StringComparison.OrdinalIgnoreCase)) return "USB 1.0 (1.5 Mbps)";
+        return string.IsNullOrEmpty(s) ? "USB 已连接" : s;
     }
 }

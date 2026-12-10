@@ -179,7 +179,8 @@ float decode_quant(uint quant_code)
 
 uint scan_subgroups(uint v)
 {
-    for (uint i = 1; i < gl_NumSubgroups; i *= 2)
+    uint num_subgroups = 128u / gl_SubgroupSize;
+    for (uint i = 1; i < num_subgroups; i *= 2)
     {
         uint up = subgroupShuffleUp(v, i);
         v += gl_SubgroupInvocationID >= i ? up : 0;
@@ -193,13 +194,14 @@ void scan_subgroups_fallback(uint local_index)
     barrier();
 
     // Slow LDS fallback for devices with wave size smaller than 16.
-    bool active_lane = local_index < gl_NumSubgroups;
+    uint num_subgroups = 128u / gl_SubgroupSize;
+    bool active_lane = local_index < num_subgroups;
 
     uint v = 0;
     if (active_lane)
         v = shared_sign_scan[local_index];
 
-    for (uint i = 1; i < gl_NumSubgroups; i *= 2)
+    for (uint i = 1; i < num_subgroups; i *= 2)
     {
         uint up = 0;
         bool do_work = local_index >= i && active_lane;
@@ -252,7 +254,13 @@ void store_coefficients(ivec2 coord, uint local_index, mat2x4 values)
 
 void main()
 {
-    uint local_index = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    // Derive subgroup ID and count from gl_LocalInvocationIndex rather than
+    // gl_SubgroupID / gl_NumSubgroups: Qualcomm Adreno 840 Vulkan driver (E031.50.19.29)
+    // misreports gl_NumSubgroups == 1 for local_size_x = 128 at wave64 and folds
+    // gl_SubgroupID to 0, dropping rows y=16..31 of every 32x32 wavelet block.
+    uint local_index = gl_LocalInvocationIndex;
+    uint subgroup_id = local_index / gl_SubgroupSize;
+    uint num_subgroups = 128u / gl_SubgroupSize;
 
     int block_index_32x32 = int(registers.block_offset_32x32 +
         gl_WorkGroupID.y * registers.block_stride_32x32 +
@@ -389,21 +397,21 @@ void main()
     // Figure out how many significant coefficients we have.
     int significant_scan = subgroupInclusiveAdd(significant_count);
     if (gl_SubgroupInvocationID == gl_SubgroupSize - 1)
-        shared_sign_scan[gl_SubgroupID] = significant_scan;
+        shared_sign_scan[subgroup_id] = significant_scan;
 
-    if (gl_NumSubgroups <= 8)
+    if (num_subgroups <= 8)
     {
         barrier();
 		if (gl_SubgroupSize <= 32)
 		{
 			// Should be more robust since not all compilers properly understand the shuffle up pattern.
 			// AMD is known to understand it well.
-			if (local_index < gl_NumSubgroups)
+			if (local_index < num_subgroups)
 				shared_sign_scan[local_index] = subgroupInclusiveAdd(shared_sign_scan[local_index]);
 		}
 		else
 		{
-			if (local_index < gl_NumSubgroups)
+			if (local_index < num_subgroups)
 				shared_sign_scan[local_index] = scan_subgroups(shared_sign_scan[local_index]);
 		}
         barrier();
@@ -415,8 +423,8 @@ void main()
 
     // Compute where we need to start reading sign bits from.
     uint sign_offset = shared_sign_offset + significant_scan - significant_count;
-    if (gl_SubgroupID != 0)
-        sign_offset += shared_sign_scan[gl_SubgroupID - 1];
+    if (subgroup_id != 0)
+        sign_offset += shared_sign_scan[subgroup_id - 1];
 
     // Read out all sign bits we could possibly access per thread.
     // On AMD at least, this 64-bit load should be vectorizable.

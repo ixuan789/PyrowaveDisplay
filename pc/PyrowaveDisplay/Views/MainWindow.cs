@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows.Input;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
@@ -283,6 +284,7 @@ internal sealed class MainWindow : Window
         _vm.Settings.PropertyChanged += OnGlobalSettingsChanged;
         _vm.LiveTelemetrySampled += OnLiveTelemetrySampled;
         _vm.TelemetryResetRequested += OnTelemetryResetRequested;
+        _vm.PromptMissingApkAsync = ShowMissingApkDialogAsync;
 
         Closed += (_, _) => OnWindowClosed();
     }
@@ -492,8 +494,63 @@ internal sealed class MainWindow : Window
         _vm.Settings.PropertyChanged -= OnGlobalSettingsChanged;
         _vm.LiveTelemetrySampled -= OnLiveTelemetrySampled;
         _vm.TelemetryResetRequested -= OnTelemetryResetRequested;
+        if (_vm.PromptMissingApkAsync == ShowMissingApkDialogAsync)
+        {
+            _vm.PromptMissingApkAsync = null;
+        }
         DetachCurrentPage();
         ClearSidebarSubscriptions();
+    }
+
+    private async Task<MissingApkPromptChoice> ShowMissingApkDialogAsync(DeviceViewModel dev)
+    {
+        if (_isClosed || _rootGrid.XamlRoot is null)
+            return MissingApkPromptChoice.Cancel;
+
+        var body = new TextBlock
+        {
+            Text = $"检测到设备「{dev.ShortTitle}」尚未安装 Pyrowave Android 接收端客户端，直接连接将无法建立画面传输。\n\n你可以立即通过 USB (ADB) 一键推送安装客户端并继续投屏，或打开「新设备向导」完成安装与性能测试。",
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 420
+        };
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = _rootGrid.XamlRoot,
+            Title = "设备尚未安装客户端",
+            Content = body,
+            PrimaryButtonText = "一键安装并连接",
+            SecondaryButtonText = "打开新设备向导",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary
+        };
+
+        ContentDialogResult result;
+        try
+        {
+            result = await dialog.ShowAsync();
+        }
+        catch
+        {
+            return MissingApkPromptChoice.Cancel;
+        }
+
+        if (result == ContentDialogResult.Primary)
+        {
+            return MissingApkPromptChoice.InstallAndConnect;
+        }
+
+        if (result == ContentDialogResult.Secondary)
+        {
+            if (!_isClosed && _rootGrid.XamlRoot is not null)
+            {
+                bool saved = await NewDeviceWizardDialog.ShowAsync(_rootGrid.XamlRoot, dev.Model, _vm.Registry, _vm.Settings.AppendLog);
+                _vm.OnWizardCompleted(dev, saved);
+            }
+            return MissingApkPromptChoice.OpenWizard;
+        }
+
+        return MissingApkPromptChoice.Cancel;
     }
 
     private void DetachCurrentPage()
@@ -730,6 +787,69 @@ internal sealed class MainWindow : Window
         AppTheme.ApplyCardSurface(heroCard);
         page.Children.Add(heroCard);
 
+        bool suppressApkBarEvents = false;
+        var apkActionBtn = new Button
+        {
+            Padding = new Thickness(14, 5, 14, 6),
+            FontWeight = FontWeights.SemiBold
+        };
+        apkActionBtn.Click += async (_, _) => await dev.InstallClientApkAsync();
+
+        var apkStatusBar = new InfoBar
+        {
+            ActionButton = apkActionBtn,
+            Margin = new Thickness(0, 6, 0, 0)
+        };
+        apkStatusBar.Closed += (_, _) =>
+        {
+            if (!suppressApkBarEvents && !dev.ApkBannerIsWarning)
+                dev.DismissOutdatedApkBanner();
+        };
+
+        void SyncApkStatusBar()
+        {
+            suppressApkBarEvents = true;
+            try
+            {
+                bool show = dev.ApkBannerVisible;
+                apkStatusBar.Severity = dev.ApkBannerIsWarning ? InfoBarSeverity.Warning : InfoBarSeverity.Informational;
+                apkStatusBar.Title = dev.ApkBannerTitle;
+                apkStatusBar.Message = dev.ApkBannerMessage;
+                apkStatusBar.IsClosable = !dev.ApkBannerIsWarning;
+                apkStatusBar.IsOpen = show;
+                apkStatusBar.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+
+                if (dev.ApkBannerIsWarning)
+                    AppTheme.ApplyAccentButton(apkActionBtn);
+                else
+                    apkActionBtn.ClearValue(FrameworkElement.StyleProperty);
+
+                apkActionBtn.IsEnabled = dev.IsConnected && !dev.IsBusy && !dev.IsInstallingApk;
+                if (dev.IsInstallingApk)
+                {
+                    var busyRow = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        Spacing = 6,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    busyRow.Children.Add(new ProgressRing { Width = 14, Height = 14, IsActive = true });
+                    busyRow.Children.Add(new TextBlock { Text = dev.ApkBannerButtonText, VerticalAlignment = VerticalAlignment.Center });
+                    apkActionBtn.Content = busyRow;
+                }
+                else
+                {
+                    apkActionBtn.Content = dev.ApkBannerButtonText;
+                }
+            }
+            finally
+            {
+                suppressApkBarEvents = false;
+            }
+        }
+        SyncApkStatusBar();
+        page.Children.Add(apkStatusBar);
+
         var applyReconnectBtn = new Button
         {
             Content = "应用并重连",
@@ -745,6 +865,7 @@ internal sealed class MainWindow : Window
             Message = "重新连接后生效",
             IsClosable = true,
             IsOpen = dev.HasPendingChanges,
+            Visibility = dev.HasPendingChanges ? Visibility.Visible : Visibility.Collapsed,
             ActionButton = applyReconnectBtn,
             Margin = new Thickness(0, 6, 0, 0)
         };
@@ -1002,6 +1123,19 @@ internal sealed class MainWindow : Window
                     break;
                 case nameof(DeviceViewModel.HasPendingChanges):
                     pendingReconnectBar.IsOpen = dev.HasPendingChanges;
+                    pendingReconnectBar.Visibility = dev.HasPendingChanges ? Visibility.Visible : Visibility.Collapsed;
+                    break;
+                case nameof(DeviceViewModel.IsConnected):
+                case nameof(DeviceViewModel.IsBusy):
+                case nameof(DeviceViewModel.IsInstallingApk):
+                case nameof(DeviceViewModel.ClientApkInstalled):
+                case nameof(DeviceViewModel.IsClientApkOutdated):
+                case nameof(DeviceViewModel.ApkBannerVisible):
+                case nameof(DeviceViewModel.ApkBannerIsWarning):
+                case nameof(DeviceViewModel.ApkBannerTitle):
+                case nameof(DeviceViewModel.ApkBannerMessage):
+                case nameof(DeviceViewModel.ApkBannerButtonText):
+                    SyncApkStatusBar();
                     break;
                 case nameof(DeviceViewModel.CanUseVirtualDisplay):
                 case nameof(DeviceViewModel.DisplayModeIndex):

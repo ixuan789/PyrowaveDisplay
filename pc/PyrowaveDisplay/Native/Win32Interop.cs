@@ -56,10 +56,21 @@ internal static unsafe class Win32Interop
     private const int TokenElevation = 20;
 
     private const uint DIGCF_PRESENT = 0x00000002;
+    private const uint DIGCF_DEVICEINTERFACE = 0x00000010;
     private const uint SPDRP_HARDWAREID = 0x00000001;
     private const uint DN_STARTED = 0x00000008;
     private const int ERROR_SEM_TIMEOUT = 121;
     private const int ERROR_PIPE_BUSY = 231;
+
+    private const uint GENERIC_WRITE = 0x40000000;
+    private const uint FILE_SHARE_READ = 0x00000001;
+    private const uint FILE_SHARE_WRITE = 0x00000002;
+    private const uint OPEN_EXISTING = 3;
+
+    private const uint IOCTL_USB_GET_NODE_INFORMATION = 0x00220408;
+    private const uint IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION = 0x00220410;
+    private const uint IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX = 0x00220448;
+    private const uint IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2 = 0x0022045C;
 
     private const uint SIID_SHIELD = 77;
     private const uint SHGSI_ICON = 0x000000100;
@@ -69,6 +80,17 @@ internal static unsafe class Win32Interop
 
     public static readonly Guid GuidDevClassMedia = new("4d36e96c-e325-11ce-bfc1-08002be10318");
     public static readonly Guid GuidDevClassHidClass = new("745a17a0-74d3-11d0-b6fe-00a0c90f57da");
+    private static readonly Guid GuidDevInterfaceUsbHub = new("f18a0e88-c30c-11d0-8815-00a0c906bed8");
+
+    public enum UsbConnectionSpeed
+    {
+        Unknown = 0,
+        LowSpeed = 1,       // USB 1.0 (1.5 Mbps)
+        FullSpeed = 2,      // USB 1.1 (12 Mbps)
+        HighSpeed = 3,      // USB 2.0 (480 Mbps)
+        SuperSpeed = 4,     // USB 3.x (5 Gbps)
+        SuperSpeedPlus = 5  // USB 3.2 (10+ Gbps)
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT
@@ -179,6 +201,88 @@ internal static unsafe class Win32Interop
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct SP_DEVICE_INTERFACE_DATA
+    {
+        public uint cbSize;
+        public Guid InterfaceClassGuid;
+        public uint Flags;
+        public nuint Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct USB_HUB_DESCRIPTOR
+    {
+        public byte bDescriptorLength;
+        public byte bDescriptorType;
+        public byte bNumberOfPorts;
+        public ushort wHubCharacteristics;
+        public byte bPowerOnToPowerGood;
+        public byte bHubControlCurrent;
+        public fixed byte bRemoveAndPowerMask[64];
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct USB_NODE_INFORMATION
+    {
+        public int NodeType;
+        public USB_HUB_DESCRIPTOR HubDescriptor;
+        public byte HubIsBusPowered;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct USB_DEVICE_DESCRIPTOR
+    {
+        public byte bLength;
+        public byte bDescriptorType;
+        public ushort bcdUSB;
+        public byte bDeviceClass;
+        public byte bDeviceSubClass;
+        public byte bDeviceProtocol;
+        public byte bMaxPacketSize0;
+        public ushort idVendor;
+        public ushort idProduct;
+        public ushort bcdDevice;
+        public byte iManufacturer;
+        public byte iProduct;
+        public byte iSerialNumber;
+        public byte bNumConfigurations;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct USB_NODE_CONNECTION_INFORMATION_EX
+    {
+        public uint ConnectionIndex;
+        public USB_DEVICE_DESCRIPTOR DeviceDescriptor;
+        public byte CurrentConfigurationValue;
+        public byte Speed;
+        public byte DeviceIsHub;
+        public ushort DeviceAddress;
+        public uint NumberOfOpenPipes;
+        public uint ConnectionStatus;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct USB_NODE_CONNECTION_INFORMATION_EX_V2
+    {
+        public uint ConnectionIndex;
+        public uint Length;
+        public uint SupportedUsbProtocols;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct USB_DESCRIPTOR_REQUEST
+    {
+        public uint ConnectionIndex;
+        public byte bmRequest;
+        public byte bRequest;
+        public ushort wValue;
+        public ushort wIndex;
+        public ushort wLength;
+        public fixed byte Data[256];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct SHSTOCKICONINFO
     {
         public uint cbSize;
@@ -246,6 +350,16 @@ internal static unsafe class Win32Interop
     private static extern bool WaitNamedPipeW(string lpNamedPipeName, uint nTimeOut);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode, nint lpSecurityAttributes,
+        uint dwCreationDisposition, uint dwFlagsAndAttributes, nint hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        nint hDevice, uint dwIoControlCode, void* lpInBuffer, uint nInBufferSize,
+        void* lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, nint lpOverlapped);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint CreateJobObjectW(nint lpJobAttributes, string? lpName);
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -267,6 +381,17 @@ internal static unsafe class Win32Interop
 
     [DllImport("setupapi.dll", SetLastError = true)]
     private static extern bool SetupDiEnumDeviceInfo(nint deviceInfoSet, uint memberIndex, ref SP_DEVINFO_DATA deviceInfoData);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    private static extern bool SetupDiEnumDeviceInterfaces(
+        nint deviceInfoSet, nint deviceInfoData, ref Guid interfaceClassGuid,
+        uint memberIndex, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData);
+
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetupDiGetDeviceInterfaceDetailW(
+        nint deviceInfoSet, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData,
+        byte* deviceInterfaceDetailData, uint deviceInterfaceDetailDataSize,
+        out uint requiredSize, nint deviceInfoData);
 
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool SetupDiGetDeviceRegistryPropertyW(
@@ -527,6 +652,171 @@ internal static unsafe class Win32Interop
         }
 
         return (foundPresent, false, lastProblem);
+    }
+
+    // ---- Host-side USB 1.x / 2.0 / 3.x / 3.2 link speed probing (immune to Android SELinux) ----
+
+    public static System.Collections.Generic.Dictionary<string, UsbConnectionSpeed> ProbeUsbDeviceSpeedsBySerial()
+    {
+        var map = new System.Collections.Generic.Dictionary<string, UsbConnectionSpeed>(StringComparer.OrdinalIgnoreCase);
+        Guid hubGuid = GuidDevInterfaceUsbHub;
+        nint hInfo = SetupDiGetClassDevsW(&hubGuid, null, 0, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (hInfo == 0 || hInfo == -1) return map;
+
+        try
+        {
+            var ifData = new SP_DEVICE_INTERFACE_DATA { cbSize = (uint)sizeof(SP_DEVICE_INTERFACE_DATA) };
+            byte[] connBuf = new byte[sizeof(USB_NODE_CONNECTION_INFORMATION_EX) + 32 * 64];
+
+            for (uint i = 0; SetupDiEnumDeviceInterfaces(hInfo, 0, ref hubGuid, i, ref ifData); i++)
+            {
+                SetupDiGetDeviceInterfaceDetailW(hInfo, ref ifData, null, 0, out uint reqSize, 0);
+                if (reqSize < 8) continue;
+
+                byte[] detailBuf = new byte[reqSize];
+                string? hubPath;
+                fixed (byte* pDetail = detailBuf)
+                {
+                    *(uint*)pDetail = (uint)(sizeof(nint) == 8 ? 8 : 6);
+                    if (!SetupDiGetDeviceInterfaceDetailW(hInfo, ref ifData, pDetail, reqSize, out _, 0))
+                        continue;
+                    hubPath = Marshal.PtrToStringUni((nint)(pDetail + 4));
+                }
+                if (string.IsNullOrEmpty(hubPath)) continue;
+
+                nint hHub = CreateFileW(hubPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
+                if (hHub == 0 || hHub == -1) continue;
+
+                try
+                {
+                    USB_NODE_INFORMATION nodeInfo = default;
+                    if (!DeviceIoControl(hHub, IOCTL_USB_GET_NODE_INFORMATION,
+                            &nodeInfo, (uint)sizeof(USB_NODE_INFORMATION),
+                            &nodeInfo, (uint)sizeof(USB_NODE_INFORMATION), out _, 0))
+                    {
+                        continue;
+                    }
+
+                    int numPorts = nodeInfo.HubDescriptor.bNumberOfPorts;
+                    for (uint port = 1; port <= numPorts; port++)
+                    {
+                        Array.Clear(connBuf, 0, sizeof(USB_NODE_CONNECTION_INFORMATION_EX));
+                        fixed (byte* pConn = connBuf)
+                        {
+                            var conn = (USB_NODE_CONNECTION_INFORMATION_EX*)pConn;
+                            conn->ConnectionIndex = port;
+                            if (!DeviceIoControl(hHub, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
+                                    pConn, (uint)connBuf.Length, pConn, (uint)connBuf.Length, out _, 0))
+                            {
+                                continue;
+                            }
+
+                            // ConnectionStatus == 1 (DeviceConnected) and not a hub
+                            if (conn->ConnectionStatus != 1 || conn->DeviceIsHub != 0) continue;
+                            byte serialIdx = conn->DeviceDescriptor.iSerialNumber;
+                            if (serialIdx == 0) continue;
+
+                            string? serial = TryReadUsbStringDescriptor(hHub, port, serialIdx);
+                            if (string.IsNullOrWhiteSpace(serial)) continue;
+
+                            UsbConnectionSpeed speed = conn->Speed switch
+                            {
+                                0 => UsbConnectionSpeed.LowSpeed,
+                                1 => UsbConnectionSpeed.FullSpeed,
+                                2 => UsbConnectionSpeed.HighSpeed,
+                                3 => UsbConnectionSpeed.SuperSpeed,
+                                _ => UsbConnectionSpeed.Unknown
+                            };
+
+                            if (speed is UsbConnectionSpeed.SuperSpeed or UsbConnectionSpeed.Unknown)
+                            {
+                                var v2 = new USB_NODE_CONNECTION_INFORMATION_EX_V2
+                                {
+                                    ConnectionIndex = port,
+                                    Length = (uint)sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2),
+                                    SupportedUsbProtocols = 0x07 // Usb110 | Usb200 | Usb300
+                                };
+                                if (DeviceIoControl(hHub, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2,
+                                        &v2, (uint)sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2),
+                                        &v2, (uint)sizeof(USB_NODE_CONNECTION_INFORMATION_EX_V2), out _, 0))
+                                {
+                                    // Bit 2 (0x04) = DeviceIsOperatingAtSuperSpeedPlusOrHigher
+                                    // Bit 0 (0x01) = DeviceIsOperatingAtSuperSpeedOrHigher
+                                    if ((v2.Flags & 0x04) != 0)
+                                        speed = UsbConnectionSpeed.SuperSpeedPlus;
+                                    else if ((v2.Flags & 0x01) != 0)
+                                        speed = UsbConnectionSpeed.SuperSpeed;
+                                }
+                            }
+
+                            if (speed != UsbConnectionSpeed.Unknown)
+                            {
+                                map[serial.Trim()] = speed;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    CloseHandle(hHub);
+                }
+            }
+        }
+        finally
+        {
+            SetupDiDestroyDeviceInfoList(hInfo);
+        }
+
+        return map;
+    }
+
+    private static string? TryReadUsbStringDescriptor(nint hHub, uint port, byte stringIndex)
+    {
+        if (TryQueryUsbStringDescriptor(hHub, port, stringIndex, 0x0409, out var s))
+            return s;
+
+        // Fallback: query supported LangID table (index 0) and retry with first reported LangID
+        USB_DESCRIPTOR_REQUEST langReq = default;
+        langReq.ConnectionIndex = port;
+        langReq.wValue = 3 << 8; // USB_STRING_DESCRIPTOR_TYPE, index 0
+        langReq.wIndex = 0;
+        langReq.wLength = 255;
+        if (DeviceIoControl(hHub, IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION,
+                &langReq, (uint)sizeof(USB_DESCRIPTOR_REQUEST),
+                &langReq, (uint)sizeof(USB_DESCRIPTOR_REQUEST), out _, 0) &&
+            langReq.Data[0] >= 4)
+        {
+            ushort langId = (ushort)(langReq.Data[2] | (langReq.Data[3] << 8));
+            if (langId != 0 && langId != 0x0409 && TryQueryUsbStringDescriptor(hHub, port, stringIndex, langId, out var s2))
+                return s2;
+        }
+
+        return null;
+    }
+
+    private static bool TryQueryUsbStringDescriptor(nint hHub, uint port, byte stringIndex, ushort langId, out string value)
+    {
+        value = "";
+        USB_DESCRIPTOR_REQUEST req = default;
+        req.ConnectionIndex = port;
+        req.wValue = (ushort)((3 << 8) | stringIndex);
+        req.wIndex = langId;
+        req.wLength = 255;
+
+        if (!DeviceIoControl(hHub, IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION,
+                &req, (uint)sizeof(USB_DESCRIPTOR_REQUEST),
+                &req, (uint)sizeof(USB_DESCRIPTOR_REQUEST), out _, 0))
+        {
+            return false;
+        }
+
+        int totalLen = req.Data[0];
+        if (totalLen <= 2 || req.Data[1] != 3) return false;
+        int charCount = Math.Min((totalLen - 2) / 2, 126);
+        if (charCount <= 0) return false;
+
+        value = Marshal.PtrToStringUni((nint)(req.Data + 2), charCount).Trim('\0', ' ');
+        return value.Length > 0;
     }
 
     // ---- Native Windows UAC Shield Icon (BGRA premultiplied for WinUI 3 WriteableBitmap) ----

@@ -1328,6 +1328,14 @@ static int push_frame(JNIEnv *env, Decoder *d, size_t size) {
     return 1;
 }
 
+static int window_extent_changed(const Decoder *d) {
+    if (!d->window) return 0;
+    int32_t ww = ANativeWindow_getWidth(d->window);
+    int32_t wh = ANativeWindow_getHeight(d->window);
+    return (ww > 0 && wh > 0 &&
+            ((uint32_t)ww != d->swap_extent.width || (uint32_t)wh != d->swap_extent.height));
+}
+
 static void draw_gpu(JNIEnv *env, Decoder *d) {
     GpuSlot *slot = &d->slots[d->slot_idx];
     d->slot_idx = (d->slot_idx + 1) % GPU_SLOTS;
@@ -1384,7 +1392,9 @@ static void draw_gpu(JNIEnv *env, Decoder *d) {
         status_error(env, "vkAcquireNextImageKHR failed", vr);
         return;
     }
-    if (vr == VK_SUBOPTIMAL_KHR) {
+    if (vr == VK_SUBOPTIMAL_KHR && window_extent_changed(d)) {
+        // Android WSI returns VK_SUBOPTIMAL_KHR every frame when preTransform=IDENTITY
+        // does not match rotated display currentTransform; only recreate on actual resize.
         d->need_swapchain_recreate = 1;
     }
 
@@ -1489,9 +1499,9 @@ static void draw_gpu(JNIEnv *env, Decoder *d) {
         .pImageIndices = &img_idx,
     };
     vr = vkQueuePresentKHR(d->vk_queue, &pi);
-    if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_SUBOPTIMAL_KHR) {
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR || (vr == VK_SUBOPTIMAL_KHR && window_extent_changed(d))) {
         d->need_swapchain_recreate = 1;
-    } else if (vr != VK_SUCCESS) {
+    } else if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) {
         status_error(env, "vkQueuePresentKHR failed", vr);
     }
 }
