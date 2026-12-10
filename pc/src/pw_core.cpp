@@ -588,6 +588,7 @@ struct PwSession {
         auto disconnect_since = Clock::now();
         bool ever_connected = false;
         bool timed_out_disconnect = false;
+        bool logged_secure_desktop_wait = false;
 
         auto check_disconnect_timeout = [&]() -> bool {
             if (!has_disconnect_timer) return false;
@@ -660,6 +661,10 @@ struct PwSession {
                 if (!usbdisplay::setup_adb_session(
                         opt_.adb_exe, opt_.serial, opt_.port, audio_port, control_port, opt_.launch_app, err, &stop_flag_)) {
                     if (!stop_flag_.load(std::memory_order_acquire)) {
+                        if (!has_disconnect_timer) {
+                            has_disconnect_timer = true;
+                            disconnect_since = Clock::now();
+                        }
                         log(PW_LOG_WARN, "等待 USB 设备: " + err);
                         sleep_ms(1000);
                     }
@@ -700,11 +705,34 @@ struct PwSession {
                     continue;
                 }
             } else {
+                if (usbdisplay::is_secure_desktop_active()) {
+                    if (!logged_secure_desktop_wait) {
+                        log(PW_LOG_INFO, "当前处于系统安全桌面（如全屏 UAC 或锁屏），等待返回桌面后继续投屏...");
+                        logged_secure_desktop_wait = true;
+                    }
+                    if (has_disconnect_timer) {
+                        disconnect_since = Clock::now();
+                    }
+                    sleep_ms(250);
+                    continue;
+                }
                 if (!capture.init(disp, !force_cpu, opt_.draw_cursor, use_hdr, err)) {
+                    if (usbdisplay::is_secure_desktop_active()) {
+                        if (!logged_secure_desktop_wait) {
+                            log(PW_LOG_INFO, "当前处于系统安全桌面（如全屏 UAC 或锁屏），等待返回桌面后继续投屏...");
+                            logged_secure_desktop_wait = true;
+                        }
+                        if (has_disconnect_timer) {
+                            disconnect_since = Clock::now();
+                        }
+                        sleep_ms(250);
+                        continue;
+                    }
                     log(PW_LOG_WARN, "抓取初始化失败: " + err);
                     sleep_ms(1000);
                     continue;
                 }
+                logged_secure_desktop_wait = false;
                 compute_output_size(opt_, capture.source_width(), capture.source_height(), dev_w, dev_h, out_w, out_h);
             }
 
@@ -849,6 +877,10 @@ struct PwSession {
 
             if (stop_flag_.load(std::memory_order_acquire) || check_disconnect_timeout()) break;
             if (!connected) {
+                if (!has_disconnect_timer) {
+                    has_disconnect_timer = true;
+                    disconnect_since = Clock::now();
+                }
                 log(PW_LOG_WARN, "无法连上平板接收端（" + err + "），重试...");
                 sleep_ms(500);
                 continue;
@@ -931,6 +963,7 @@ struct PwSession {
             uint64_t win_acks = 0;
             std::deque<Clock::time_point> pending_sends;
             bool stream_broken = false;
+            bool need_pipeline_rebuild = false;
 
             auto apply_pending_hot_updates = [&]() {
                 if (!control_client.is_connected()) return;
@@ -1086,7 +1119,87 @@ struct PwSession {
                     continue;
                 }
                 if (st == usbdisplay::CaptureStatus::AccessLost) {
-                    log(PW_LOG_INFO, "显示模式或拓扑变化（" + err + "），正在重新建立抓取...");
+                    // Full-screen UAC / Secure Desktop / lock screen / display mode switch:
+                    // Keep the TCP video/control/audio connections and virtual display alive and
+                    // attempt in-place DXGI duplication recovery instead of dropping the session.
+                    input_injector.reset_all();
+                    log(PW_LOG_INFO, "检测到系统安全桌面（如全屏 UAC）或显示切换（" + err + "），保持连接并等待恢复画面...");
+
+                    bool recovered = false;
+                    bool has_non_uac_fail_since = false;
+                    auto non_uac_fail_since = Clock::now();
+                    std::string last_re_err;
+
+                    while (!stop_flag_.load(std::memory_order_acquire) && !stream_broken) {
+                        if (control_client.take_reconnect_request()) {
+                            log(PW_LOG_INFO, "收到平板主动重连请求，正在重建会话...");
+                            has_disconnect_timer = true;
+                            disconnect_since = Clock::now();
+                            stream_broken = true;
+                            break;
+                        }
+                        if (control_client.was_connected() && !control_client.is_connected()) {
+                            log(PW_LOG_WARN, "控制通道已断开（平板端可能已退出或拔线），准备重连...");
+                            has_disconnect_timer = true;
+                            disconnect_since = Clock::now();
+                            stream_broken = true;
+                            break;
+                        }
+                        if (!drain_ready_acks(0)) break;
+
+                        bool mode_changed = false;
+                        std::string re_err;
+                        if (capture.reacquire_duplication(disp, use_hdr, mode_changed, re_err)) {
+                            if (mode_changed) {
+                                log(PW_LOG_INFO, "显示分辨率或色彩模式已变化（" + re_err + "），正在无缝重建编码管线...");
+                                need_pipeline_rebuild = true;
+                            } else {
+                                log(PW_LOG_INFO, "桌面抓取已无缝恢复，继续实时投屏。");
+                                recovered = true;
+                            }
+                            break;
+                        }
+
+                        last_re_err = re_err;
+                        if (usbdisplay::is_secure_desktop_active()) {
+                            // Still on UAC / Lock screen: wait patiently without timing out.
+                            has_non_uac_fail_since = false;
+                        } else {
+                            if (!has_non_uac_fail_since) {
+                                has_non_uac_fail_since = true;
+                                non_uac_fail_since = Clock::now();
+                            } else if (std::chrono::duration<double>(Clock::now() - non_uac_fail_since).count() >= 2.5) {
+                                log(PW_LOG_INFO, "显示拓扑已变化（" + last_re_err + "），正在重新探测显示器并重建抓取...");
+                                need_pipeline_rebuild = true;
+                                break;
+                            }
+                        }
+
+                        auto now_wait = Clock::now();
+                        double win_sec = std::chrono::duration<double>(now_wait - stats_window_start).count();
+                        if (win_sec >= 0.5) {
+                            emit_stats_window(win_sec);
+                            stats_window_start = now_wait;
+                            win_frames = 0;
+                            win_bytes = 0;
+                            win_enc_ms = 0.0;
+                            win_ack_ms = 0.0;
+                            win_acks = 0;
+                        }
+
+                        sleep_ms(150);
+                    }
+
+                    if (recovered) {
+                        next_frame_time = Clock::now();
+                        stats_window_start = Clock::now();
+                        win_frames = 0;
+                        win_bytes = 0;
+                        win_enc_ms = 0.0;
+                        win_ack_ms = 0.0;
+                        win_acks = 0;
+                        continue;
+                    }
                     break;
                 }
                 if (st == usbdisplay::CaptureStatus::Error) {
@@ -1171,12 +1284,16 @@ struct PwSession {
             input_injector.reset_all();
 
             if (!stop_flag_.load(std::memory_order_acquire)) {
-                if (!has_disconnect_timer) {
-                    has_disconnect_timer = true;
-                    disconnect_since = Clock::now();
-                }
-                if (!check_disconnect_timeout()) {
-                    sleep_ms(500);
+                if (!need_pipeline_rebuild) {
+                    if (!has_disconnect_timer) {
+                        has_disconnect_timer = true;
+                        disconnect_since = Clock::now();
+                    }
+                    if (!check_disconnect_timeout()) {
+                        sleep_ms(500);
+                    }
+                } else {
+                    sleep_ms(150);
                 }
             }
         }

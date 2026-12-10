@@ -40,6 +40,7 @@ struct GpuAdapterInfo {
 
 std::vector<DisplayInfo> enumerate_displays();
 std::vector<GpuAdapterInfo> enumerate_gpu_adapters();
+bool is_secure_desktop_active();
 
 enum class CaptureStatus {
     FrameReady,   // Desktop or cursor changed; desktop texture updated
@@ -100,6 +101,15 @@ public:
     // Acquires the latest desktop frame (up to timeout_ms).
     // If force_redraw is true and a previous frame exists, re-composites and returns FrameReady immediately.
     CaptureStatus acquire(uint32_t timeout_ms, bool force_redraw, std::string &error_out);
+
+    // Releases the stale IDXGIOutputDuplication and attempts to recreate it in-place on the existing
+    // D3D11 device & shared textures (e.g. after full-screen UAC / Secure Desktop dismissal).
+    // Returns true if duplication was restored or if a full pipeline rebuild is required (mode_changed_out = true).
+    // Returns false if capture is still temporarily blocked (e.g. UAC / lock screen still active).
+    bool reacquire_duplication(const DisplayInfo &display,
+                               bool capture_hdr_fp16,
+                               bool &mode_changed_out,
+                               std::string &error_out);
 
     // Signals the D3D11 shared fence and flushes so Vulkan can safely read desktop_tex_.
     // Returns the fence value Vulkan should wait on (0 if fence unavailable).

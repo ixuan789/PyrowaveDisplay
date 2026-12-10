@@ -536,6 +536,23 @@ std::vector<GpuAdapterInfo> enumerate_gpu_adapters() {
     return result;
 }
 
+bool is_secure_desktop_active() {
+    HDESK hdesk = OpenInputDesktop(0, FALSE, GENERIC_READ);
+    if (!hdesk) {
+        // Non-SYSTEM processes receive ERROR_ACCESS_DENIED when Windows switches to the
+        // Winlogon Secure Desktop (full-screen UAC prompt, Ctrl+Alt+Del, Lock screen).
+        return true;
+    }
+    wchar_t name[128] = {};
+    DWORD needed = 0;
+    bool is_default = true;
+    if (GetUserObjectInformationW(hdesk, UOI_NAME, name, sizeof(name), &needed)) {
+        is_default = (_wcsicmp(name, L"Default") == 0);
+    }
+    CloseDesktop(hdesk);
+    return !is_default;
+}
+
 DesktopCapture::~DesktopCapture() {
     shutdown();
 }
@@ -1109,7 +1126,12 @@ CaptureStatus DesktopCapture::acquire(uint32_t timeout_ms, bool force_redraw, st
         }
         return CaptureStatus::NoChange;
     }
-    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_REMOVED) {
+    if (hr == DXGI_ERROR_ACCESS_LOST ||
+        hr == DXGI_ERROR_DEVICE_RESET ||
+        hr == DXGI_ERROR_DEVICE_REMOVED ||
+        hr == DXGI_ERROR_SESSION_DISCONNECTED ||
+        hr == E_ACCESSDENIED ||
+        hr == DXGI_ERROR_INVALID_CALL) {
         error_out = hr_str("DXGI duplication access lost", hr);
         return CaptureStatus::AccessLost;
     }
@@ -1159,6 +1181,128 @@ CaptureStatus DesktopCapture::acquire(uint32_t timeout_ms, bool force_redraw, st
 
     render_composite_frame();
     return CaptureStatus::FrameReady;
+}
+
+bool DesktopCapture::reacquire_duplication(const DisplayInfo &display,
+                                           bool capture_hdr_fp16,
+                                           bool &mode_changed_out,
+                                           std::string &error_out) {
+    mode_changed_out = false;
+    duplication_.Reset();
+
+    if (!device_) {
+        mode_changed_out = true;
+        error_out = "D3D11 device unavailable";
+        return true;
+    }
+    if (device_->GetDeviceRemovedReason() != S_OK) {
+        mode_changed_out = true;
+        error_out = "D3D11 device reset/removed";
+        return true;
+    }
+
+    if (is_secure_desktop_active()) {
+        error_out = "Secure desktop active (UAC/Lock screen)";
+        return false;
+    }
+
+    ComPtr<IDXGIFactory1> factory;
+    HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) {
+        error_out = hr_str("CreateDXGIFactory1 failed", hr);
+        return false;
+    }
+
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<IDXGIFactory4> factory4;
+    if (SUCCEEDED(factory.As(&factory4))) {
+        factory4->EnumAdapterByLuid(adapter_luid_, IID_PPV_ARGS(&adapter));
+    }
+    if (!adapter) {
+        for (UINT i = 0;; i++) {
+            ComPtr<IDXGIAdapter1> cand;
+            if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(cand->GetDesc1(&desc)) &&
+                desc.AdapterLuid.LowPart == adapter_luid_.LowPart &&
+                desc.AdapterLuid.HighPart == adapter_luid_.HighPart) {
+                adapter = cand;
+                break;
+            }
+        }
+    }
+    if (!adapter) {
+        error_out = "DXGI adapter temporarily unavailable";
+        return false;
+    }
+
+    ComPtr<IDXGIOutput> output;
+    if (!display.output_name.empty()) {
+        for (UINT j = 0;; j++) {
+            ComPtr<IDXGIOutput> cand;
+            if (adapter->EnumOutputs(j, &cand) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC od{};
+            if (SUCCEEDED(cand->GetDesc(&od)) &&
+                _wcsicmp(od.DeviceName, display.output_name.c_str()) == 0) {
+                output = cand;
+                break;
+            }
+        }
+    }
+    if (!output) {
+        adapter->EnumOutputs(display.output_index, &output);
+    }
+    if (!output) {
+        error_out = "DXGI output temporarily unavailable";
+        return false;
+    }
+
+    ComPtr<IDXGIOutput1> output1;
+    hr = output.As(&output1);
+    if (FAILED(hr)) {
+        error_out = hr_str("IDXGIOutput1 unavailable", hr);
+        return false;
+    }
+
+    ComPtr<IDXGIOutput5> output5;
+    if (SUCCEEDED(output.As(&output5))) {
+        if (capture_hdr_fp16) {
+            static const DXGI_FORMAT hdr_formats[] = {
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+            };
+            hr = output5->DuplicateOutput1(device_.Get(), 0, static_cast<UINT>(std::size(hdr_formats)), hdr_formats, &duplication_);
+        } else {
+            static const DXGI_FORMAT formats[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
+            hr = output5->DuplicateOutput1(device_.Get(), 0, static_cast<UINT>(std::size(formats)), formats, &duplication_);
+        }
+    } else {
+        hr = E_NOINTERFACE;
+    }
+    if (FAILED(hr)) {
+        hr = output1->DuplicateOutput(device_.Get(), &duplication_);
+    }
+    if (FAILED(hr)) {
+        error_out = hr_str("DuplicateOutput retry failed", hr);
+        return false;
+    }
+
+    DXGI_OUTDUPL_DESC dupl_desc{};
+    duplication_->GetDesc(&dupl_desc);
+    const bool new_fp16 = (dupl_desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const int new_w = static_cast<int>(dupl_desc.ModeDesc.Width);
+    const int new_h = static_cast<int>(dupl_desc.ModeDesc.Height);
+
+    if ((new_w > 0 && new_w != src_w_) || (new_h > 0 && new_h != src_h_) || (new_fp16 != is_fp16_)) {
+        duplication_.Reset();
+        mode_changed_out = true;
+        error_out = "Display mode or color format changed";
+        return true;
+    }
+
+    // Force the first AcquireNextFrame after recovery to immediately refresh clean_tex_.
+    has_clean_frame_ = false;
+    return true;
 }
 
 uint64_t DesktopCapture::signal_gpu_fence() {
