@@ -1,0 +1,833 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Threading.Tasks;
+using System.Windows.Input;
+using PyrowaveDisplay.Models;
+using PyrowaveDisplay.Native;
+using PyrowaveDisplay.Services;
+
+namespace PyrowaveDisplay.ViewModels;
+
+internal sealed class DeviceViewModel : ObservableObject
+{
+    public static readonly string[] OrientationLabels =
+    [
+        "自动 (传感器)",
+        "横屏 (0°)",
+        "横屏倒置 (180°)",
+        "竖屏 (90°)",
+        "竖屏倒置 (270°)"
+    ];
+
+    public static readonly string[] DisplayModeLabels = ["扩展副屏", "镜像主屏"];
+    public static readonly string[] ChromaLabels = ["4:4:4 Full", "4:2:0 Full"];
+    public static readonly string[] ColorGamutLabels = ["标准 (sRGB / BT.709)", "广色域 (P3 / BT.2020)"];
+    public static readonly string[] GammaLabels = ["标准 (sRGB / PQ)", "Gamma 2.2 (暗部校正)"];
+    public static readonly string[] VddBackendLabels = ["自动", "SudoVDA", "Sunshine VDD"];
+    public static readonly string[] InFlightLabels = ["1 帧", "2 帧"];
+
+    private readonly MainViewModel _main;
+    private readonly AsyncRelayCommand _toggleStreamCommand;
+    private readonly AsyncRelayCommand _applyAndReconnectCommand;
+    private readonly RelayCommand _toggleBitrateModeCommand;
+    private readonly AsyncRelayCommand _sendTestPatternCommand;
+    private readonly RelayCommand _saveDisplayNameCommand;
+    private readonly RelayCommand _removeDeviceCommand;
+
+    private bool _isStreaming;
+    private bool _isTestPattern;
+    private bool _isBusy;
+    private bool _hasPendingChanges;
+    private string _statusSubtitle = "";
+    private string _perfMonitorSummary = "连接后查看本机编码、USB 链路、设备解码延迟与实时码率曲线";
+
+    private int _preferredDisplayModeIndex;
+    private int _chromaIndex;
+    private int _vddBackendIndex;
+    private int _inFlightIndex = 1;
+    private string _editableDisplayName;
+
+    private string _bitrateSummary = "";
+    private string _feasibilityBadgeText = "可用";
+    private FeasibilityLevel _feasibilityLevel = FeasibilityLevel.Available;
+    private string _feasibilitySummary = "";
+
+    public DeviceProfile Model { get; }
+
+    public DeviceViewModel(DeviceProfile model, MainViewModel main)
+    {
+        Model = model;
+        _main = main;
+        _editableDisplayName = model.DisplayName;
+
+        _toggleStreamCommand = new AsyncRelayCommand(() => _main.ToggleStreamingAsync(this), () => CanConnect);
+        _applyAndReconnectCommand = new AsyncRelayCommand(async () =>
+        {
+            HasPendingChanges = false;
+            await _main.StartStreamingAsync(this, testPattern: false);
+        }, () => IsConnected && !IsBusy);
+        _toggleBitrateModeCommand = new RelayCommand(ToggleBitrateMode);
+        _sendTestPatternCommand = new AsyncRelayCommand(async () =>
+        {
+            _main.Settings.AppendLog($"发送校准测试图 -> {ShortTitle}");
+            await _main.StartStreamingAsync(this, testPattern: true);
+        }, () => IsConnected && !IsBusy);
+        _saveDisplayNameCommand = new RelayCommand(SaveDisplayName);
+        _removeDeviceCommand = new RelayCommand(() => _main.RemoveDevice(this));
+
+        _statusSubtitle = BuildIdleSubtitle();
+        RecalculateEstimate();
+    }
+
+    public string Serial => Model.Serial;
+    public string ShortTitle => Model.ShortTitle;
+    public bool IsConnected => Model.IsConnected;
+    public bool SupportsHdr => Model.SupportsHdr;
+
+    public bool IsPhoneFormFactor
+    {
+        get
+        {
+            int hi = Math.Max(Model.NativeWidth, Model.NativeHeight);
+            int lo = Math.Min(Model.NativeWidth, Model.NativeHeight);
+            return lo > 0 && (double)hi / lo > (17.0 / 9.0);
+        }
+    }
+
+    public List<int> SortedRefreshRates => Model.SupportedRefreshRates.OrderByDescending(x => x).ToList();
+    public IReadOnlyList<string> ResolutionItems => Model.Resolutions.Select(r => r.ToString()).ToList();
+    public IReadOnlyList<string> RefreshRateItems => SortedRefreshRates.Select(hz => $"{hz} Hz").ToList();
+
+    public string RefreshRateHint
+    {
+        get
+        {
+            var rates = SortedRefreshRates;
+            return rates.Count > 1
+                ? $"设备支持 {rates.Min()}–{rates.Max()} Hz"
+                : $"设备刷新率 {rates.FirstOrDefault(60)} Hz";
+        }
+    }
+
+    public string HdrHint => Model.SupportsHdr
+        ? $"支持 {string.Join(" / ", Model.HdrFormats)} · 峰值 {Model.MaxLuminanceNits} nits"
+        : "当前设备不支持 HDR，使用 SDR 全范围输出";
+
+    public string DeviceArchiveDescription => $"序列号 {Model.Serial} · 共 {Model.Resolutions.Count} 项分辨率";
+
+    public bool IsStreaming
+    {
+        get => _isStreaming;
+        internal set
+        {
+            if (SetProperty(ref _isStreaming, value))
+            {
+                if (!value)
+                {
+                    _isTestPattern = false;
+                    HasPendingChanges = false;
+                }
+                OnPropertyChanged(nameof(StatusTitle));
+                OnPropertyChanged(nameof(PrimaryActionText));
+                OnPropertyChanged(nameof(CanRunWizard));
+                NotifyCommands();
+            }
+        }
+    }
+
+    public bool IsTestPattern
+    {
+        get => _isTestPattern;
+        internal set
+        {
+            if (SetProperty(ref _isTestPattern, value))
+            {
+                OnPropertyChanged(nameof(StatusTitle));
+            }
+        }
+    }
+
+    public bool IsBusy
+    {
+        get => _isBusy;
+        internal set
+        {
+            if (SetProperty(ref _isBusy, value))
+            {
+                OnPropertyChanged(nameof(StatusTitle));
+                OnPropertyChanged(nameof(CanConnect));
+                OnPropertyChanged(nameof(CanRunWizard));
+                NotifyCommands();
+            }
+        }
+    }
+
+    public bool CanConnect => IsConnected && !IsBusy;
+    public bool CanRunWizard => !IsStreaming && !IsBusy;
+
+    public string StatusTitle
+    {
+        get
+        {
+            if (IsBusy && !IsStreaming) return "正在连接...";
+            if (!IsConnected) return "未连接";
+            if (IsStreaming) return IsTestPattern ? "正在输出测试图" : "正在投屏";
+            return "已就绪";
+        }
+    }
+
+    public string PrimaryActionText => IsStreaming ? "断开" : "连接";
+
+    public string StatusSubtitle
+    {
+        get => _statusSubtitle;
+        private set => SetProperty(ref _statusSubtitle, value);
+    }
+
+    public string PerfMonitorSummary
+    {
+        get => _perfMonitorSummary;
+        private set => SetProperty(ref _perfMonitorSummary, value);
+    }
+
+    public bool HasPendingChanges
+    {
+        get => _hasPendingChanges;
+        set => SetProperty(ref _hasPendingChanges, value);
+    }
+
+    public bool CanUseVirtualDisplay => _main.IsSudoVdaReady;
+
+    public string DisplayModeDescription => CanUseVirtualDisplay
+        ? "作为独立扩展显示器或镜像当前主屏"
+        : "未安装 SudoVDA 驱动，扩展副屏不可用，当前仅支持镜像主屏";
+
+    public string VddBackendDescription => CanUseVirtualDisplay
+        ? "创建虚拟扩展屏使用的驱动后端"
+        : "需先安装 SudoVDA 驱动后才能使用虚拟扩展屏";
+
+    public int DisplayModeIndex
+    {
+        get => CanUseVirtualDisplay ? _preferredDisplayModeIndex : 1;
+        set
+        {
+            if (!CanUseVirtualDisplay)
+            {
+                OnPropertyChanged();
+                return;
+            }
+            int clamped = Math.Clamp(value, 0, DisplayModeLabels.Length - 1);
+            if (_preferredDisplayModeIndex == clamped) return;
+            _preferredDisplayModeIndex = clamped;
+            OnPropertyChanged();
+            MarkPendingIfStreaming();
+        }
+    }
+
+    public void NotifyHostCapabilitiesChanged()
+    {
+        OnPropertyChanged(nameof(CanUseVirtualDisplay));
+        OnPropertyChanged(nameof(DisplayModeIndex));
+        OnPropertyChanged(nameof(DisplayModeDescription));
+        OnPropertyChanged(nameof(VddBackendDescription));
+    }
+
+    public int SelectedResolutionIndex
+    {
+        get => Model.Resolutions.Count > 0 ? Math.Clamp(Model.SelectedResolutionIndex, 0, Model.Resolutions.Count - 1) : 0;
+        set
+        {
+            int clamped = Model.Resolutions.Count > 0 ? Math.Clamp(value, 0, Model.Resolutions.Count - 1) : 0;
+            if (Model.SelectedResolutionIndex == clamped) return;
+            Model.SelectedResolutionIndex = clamped;
+            OnPropertyChanged();
+            _main.SaveRegistry();
+            RecalculateEstimate();
+            MarkPendingIfStreaming();
+        }
+    }
+
+    public int SelectedRefreshIndex
+    {
+        get
+        {
+            var rates = SortedRefreshRates;
+            if (rates.Count == 0) return 0;
+            int savedHz = Model.SelectedRefreshHz > 0 ? Model.SelectedRefreshHz : Model.CurrentRefreshHz;
+            int idx = rates.IndexOf(savedHz);
+            return idx >= 0 ? idx : 0;
+        }
+        set
+        {
+            var rates = SortedRefreshRates;
+            if (value < 0 || value >= rates.Count) return;
+            int hz = rates[value];
+            if (Model.SelectedRefreshHz == hz) return;
+            Model.SelectedRefreshHz = hz;
+            OnPropertyChanged();
+            _main.SaveRegistry();
+            RecalculateEstimate();
+            MarkPendingIfStreaming();
+        }
+    }
+
+    public int ActiveRefreshHz
+    {
+        get
+        {
+            var rates = SortedRefreshRates;
+            int idx = SelectedRefreshIndex;
+            return idx >= 0 && idx < rates.Count ? rates[idx] : (Model.CurrentRefreshHz > 0 ? Model.CurrentRefreshHz : 60);
+        }
+    }
+
+    public bool EnableHdr
+    {
+        get => Model.SupportsHdr && (Model.EnableHdr ?? true);
+        set
+        {
+            bool effective = Model.SupportsHdr && value;
+            if (Model.EnableHdr == effective) return;
+            Model.EnableHdr = effective;
+            OnPropertyChanged();
+            _main.SaveRegistry();
+            RecalculateEstimate();
+            MarkPendingIfStreaming();
+        }
+    }
+
+    public bool EnableAudio
+    {
+        get => Model.EnableAudio;
+        set
+        {
+            if (Model.EnableAudio == value) return;
+            Model.EnableAudio = value;
+            OnPropertyChanged();
+            _main.SaveRegistry();
+            MarkPendingIfStreaming();
+        }
+    }
+
+    // Zero-reconnect live hot-update: Color Gamut
+    public int ColorGamutIndex
+    {
+        get => Math.Clamp(Model.ColorGamutMode, 0, ColorGamutLabels.Length - 1);
+        set
+        {
+            int clamped = Math.Clamp(value, 0, ColorGamutLabels.Length - 1);
+            if (Model.ColorGamutMode == clamped) return;
+            Model.ColorGamutMode = clamped;
+            OnPropertyChanged();
+            _main.SaveRegistry();
+            if (!_main.TryHotUpdateColorConfig(this))
+            {
+                MarkPendingIfStreaming();
+            }
+        }
+    }
+
+    // Zero-reconnect live hot-update: Gamma
+    public int GammaIndex
+    {
+        get => Math.Clamp(Model.GammaMode, 0, GammaLabels.Length - 1);
+        set
+        {
+            int clamped = Math.Clamp(value, 0, GammaLabels.Length - 1);
+            if (Model.GammaMode == clamped) return;
+            Model.GammaMode = clamped;
+            OnPropertyChanged();
+            _main.SaveRegistry();
+            if (!_main.TryHotUpdateColorConfig(this))
+            {
+                MarkPendingIfStreaming();
+            }
+        }
+    }
+
+    public bool ManualBitrateMode
+    {
+        get => Model.ManualBitrateMode;
+        private set
+        {
+            if (Model.ManualBitrateMode == value) return;
+            Model.ManualBitrateMode = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(BitrateSliderMinimum));
+            OnPropertyChanged(nameof(BitrateSliderMaximum));
+            OnPropertyChanged(nameof(BitrateSliderValue));
+            OnPropertyChanged(nameof(BitrateModeButtonText));
+            OnPropertyChanged(nameof(BitrateModeTooltip));
+        }
+    }
+
+    public double BitrateOffsetPercent
+    {
+        get => Model.BitrateOffsetPercent;
+        set
+        {
+            double rounded = Math.Clamp(Math.Round(value / 5.0) * 5.0, -100.0, 100.0);
+            if (Math.Abs(Model.BitrateOffsetPercent - rounded) < 0.001) return;
+            Model.BitrateOffsetPercent = rounded;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(BitrateSliderValue));
+            _main.SaveRegistry();
+            RecalculateEstimate();
+            MarkPendingIfStreaming();
+        }
+    }
+
+    public double ManualBitrateMbps
+    {
+        get => Model.ManualBitrateMbps;
+        set
+        {
+            double clamped = Math.Clamp(value, PerformanceModel.MinManualMbps, PerformanceModel.MaxManualMbps);
+            if (Math.Abs(Model.ManualBitrateMbps - clamped) < 0.001) return;
+            Model.ManualBitrateMbps = clamped;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(BitrateSliderValue));
+            _main.SaveRegistry();
+            RecalculateEstimate();
+            MarkPendingIfStreaming();
+        }
+    }
+
+    public double BitrateSliderMinimum => ManualBitrateMode ? 0.0 : -100.0;
+    public double BitrateSliderMaximum => ManualBitrateMode ? 1000.0 : 100.0;
+
+    public double BitrateSliderValue
+    {
+        get => ManualBitrateMode
+            ? PerformanceModel.ManualMbpsToSlider(Model.ManualBitrateMbps)
+            : Math.Clamp(Model.BitrateOffsetPercent, -100.0, 100.0);
+        set
+        {
+            if (ManualBitrateMode)
+                ManualBitrateMbps = PerformanceModel.SliderToManualMbps(value);
+            else
+                BitrateOffsetPercent = value;
+        }
+    }
+
+    public string BitrateModeButtonText => ManualBitrateMode ? "按推荐" : "自定义";
+    public string BitrateModeTooltip => ManualBitrateMode
+        ? "切换回按推荐值百分比偏移调节"
+        : "切换为 10–2000 Mbps 对数手动码率滑块";
+
+    public string BitrateSummary
+    {
+        get => _bitrateSummary;
+        private set => SetProperty(ref _bitrateSummary, value);
+    }
+
+    public string FeasibilityBadgeText
+    {
+        get => _feasibilityBadgeText;
+        private set => SetProperty(ref _feasibilityBadgeText, value);
+    }
+
+    public FeasibilityLevel FeasibilityLevel
+    {
+        get => _feasibilityLevel;
+        private set => SetProperty(ref _feasibilityLevel, value);
+    }
+
+    public string FeasibilitySummary
+    {
+        get => _feasibilitySummary;
+        private set => SetProperty(ref _feasibilitySummary, value);
+    }
+
+    public string WizardButtonText => !Model.ClientApkInstalled
+        ? "安装客户端并引导"
+        : (Model.ClientApkVersionCode < DeviceProbeService.BundledApkVersionCode ? "更新客户端并引导" : "新设备向导");
+
+    public string InputForwardingSummary
+    {
+        get
+        {
+            var on = new List<string>();
+            if (Model.EnableTouchInput) on.Add("多点触控");
+            if (Model.EnableStylusInput) on.Add("手写笔");
+            if (Model.EnableKeyboardInput) on.Add("键盘");
+            if (Model.EnableMouseTrackpadInput) on.Add("鼠标/触控板");
+            if (Model.EnableGamepadInput) on.Add("手柄");
+            return on.Count > 0 ? $"已启用：{string.Join(" · ", on)}" : "已全部关闭";
+        }
+    }
+
+    // Zero-reconnect live hot-update: Input Forwarding
+    public bool EnableTouchInput
+    {
+        get => Model.EnableTouchInput;
+        set { if (Model.EnableTouchInput != value) { Model.EnableTouchInput = value; OnInputPreferenceChanged(); } }
+    }
+
+    public bool EnableStylusInput
+    {
+        get => Model.EnableStylusInput;
+        set { if (Model.EnableStylusInput != value) { Model.EnableStylusInput = value; OnInputPreferenceChanged(); } }
+    }
+
+    public bool EnableKeyboardInput
+    {
+        get => Model.EnableKeyboardInput;
+        set { if (Model.EnableKeyboardInput != value) { Model.EnableKeyboardInput = value; OnInputPreferenceChanged(); } }
+    }
+
+    public bool EnableMouseTrackpadInput
+    {
+        get => Model.EnableMouseTrackpadInput;
+        set { if (Model.EnableMouseTrackpadInput != value) { Model.EnableMouseTrackpadInput = value; OnInputPreferenceChanged(); } }
+    }
+
+    public bool EnableGamepadInput
+    {
+        get => Model.EnableGamepadInput;
+        set { if (Model.EnableGamepadInput != value) { Model.EnableGamepadInput = value; OnInputPreferenceChanged(); } }
+    }
+
+    public bool AutoConnectOnPlug
+    {
+        get => Model.AutoConnectOnPlug;
+        set
+        {
+            if (Model.AutoConnectOnPlug == value) return;
+            Model.AutoConnectOnPlug = value;
+            OnPropertyChanged();
+            _main.SaveRegistry();
+            _main.SyncHotplugTracker();
+            _main.Settings.AppendLog($"{ShortTitle} 连接后自动投屏：{(value ? "开" : "关")}");
+        }
+    }
+
+    public int ChromaIndex
+    {
+        get => _chromaIndex;
+        set
+        {
+            if (SetProperty(ref _chromaIndex, Math.Clamp(value, 0, ChromaLabels.Length - 1)))
+            {
+                RecalculateEstimate();
+                MarkPendingIfStreaming();
+            }
+        }
+    }
+
+    public int VddBackendIndex
+    {
+        get => _vddBackendIndex;
+        set
+        {
+            if (SetProperty(ref _vddBackendIndex, Math.Clamp(value, 0, VddBackendLabels.Length - 1)))
+            {
+                MarkPendingIfStreaming();
+            }
+        }
+    }
+
+    public int InFlightIndex
+    {
+        get => _inFlightIndex;
+        set
+        {
+            if (SetProperty(ref _inFlightIndex, Math.Clamp(value, 0, InFlightLabels.Length - 1)))
+            {
+                RecalculateEstimate();
+                MarkPendingIfStreaming();
+            }
+        }
+    }
+
+    // Zero-reconnect live hot-update: Orientation
+    public int OrientationMode
+    {
+        get => Math.Clamp(Model.OrientationMode, 0, OrientationLabels.Length - 1);
+        set
+        {
+            int clamped = Math.Clamp(value, 0, OrientationLabels.Length - 1);
+            if (Model.OrientationMode == clamped) return;
+            Model.OrientationMode = clamped;
+            OnPropertyChanged();
+            _main.SaveRegistry();
+            if (!_main.TryHotUpdateOrientation(this))
+            {
+                MarkPendingIfStreaming();
+            }
+        }
+    }
+
+    public string EditableDisplayName
+    {
+        get => _editableDisplayName;
+        set => SetProperty(ref _editableDisplayName, value);
+    }
+
+    public ICommand ToggleStreamCommand => _toggleStreamCommand;
+    public ICommand ApplyAndReconnectCommand => _applyAndReconnectCommand;
+    public ICommand ToggleBitrateModeCommand => _toggleBitrateModeCommand;
+    public ICommand SendTestPatternCommand => _sendTestPatternCommand;
+    public ICommand SaveDisplayNameCommand => _saveDisplayNameCommand;
+    public ICommand RemoveDeviceCommand => _removeDeviceCommand;
+
+    private void OnInputPreferenceChanged([CallerMemberName] string? prop = null)
+    {
+        OnPropertyChanged(prop);
+        OnPropertyChanged(nameof(InputForwardingSummary));
+        _main.SaveRegistry();
+        if (!_main.TryHotUpdateInputMask(this))
+        {
+            MarkPendingIfStreaming();
+        }
+    }
+
+    private void ToggleBitrateMode()
+    {
+        if (!Model.ManualBitrateMode)
+        {
+            var est = ComputeEstimate();
+            Model.ManualBitrateMbps = est.EffectiveBitrateMbps;
+            ManualBitrateMode = true;
+        }
+        else
+        {
+            ManualBitrateMode = false;
+        }
+        _main.SaveRegistry();
+        RecalculateEstimate();
+        MarkPendingIfStreaming();
+    }
+
+    private void SaveDisplayName()
+    {
+        var next = _editableDisplayName.Trim();
+        if (string.IsNullOrEmpty(next)) return;
+        Model.DisplayName = next;
+        _editableDisplayName = next;
+        OnPropertyChanged(nameof(EditableDisplayName));
+        OnPropertyChanged(nameof(ShortTitle));
+        _main.SaveRegistry();
+        _main.Settings.AppendLog($"更新设备名称：{next}");
+        _main.NotifyDeviceMetadataChanged(this);
+    }
+
+    private void MarkPendingIfStreaming()
+    {
+        if (IsStreaming) HasPendingChanges = true;
+    }
+
+    private void NotifyCommands()
+    {
+        _toggleStreamCommand.NotifyCanExecuteChanged();
+        _applyAndReconnectCommand.NotifyCanExecuteChanged();
+        _sendTestPatternCommand.NotifyCanExecuteChanged();
+    }
+
+    public LoadEstimate ComputeEstimate()
+    {
+        var res = (Model.SelectedResolutionIndex >= 0 && Model.SelectedResolutionIndex < Model.Resolutions.Count)
+            ? Model.Resolutions[Model.SelectedResolutionIndex]
+            : new ResolutionPreset { Width = Model.NativeWidth, Height = Model.NativeHeight };
+        int fps = ActiveRefreshHz;
+        bool c444 = ChromaIndex == 0;
+        bool hdr = EnableHdr;
+        int inFlight = InFlightIndex == 1 ? 2 : 1;
+
+        double usbMax = PerformanceModel.EstimateUsbLinkMbps(Model.UsbSpeed);
+        return PerformanceModel.Estimate(
+            res.Width, res.Height, fps, c444, hdr,
+            _main.HostMaxEncodeEqMPix, Model.MaxDecodeEqMPix, usbMax,
+            inFlight, Model.ManualBitrateMode, Model.BitrateOffsetPercent, Model.ManualBitrateMbps);
+    }
+
+    public void RecalculateEstimate()
+    {
+        var est = ComputeEstimate();
+
+        if (Model.ManualBitrateMode)
+        {
+            BitrateSummary = $"自定义 {est.EffectiveBitrateMbps:0} Mbps（推荐 {est.RecommendedBitrateMbps:0} Mbps · 约 {est.FrameBudgetKiB:0} KiB/帧）";
+        }
+        else
+        {
+            string sign = Model.BitrateOffsetPercent >= 0 ? "+" : "";
+            BitrateSummary = $"推荐偏移 {sign}{Model.BitrateOffsetPercent:0}% · {est.EffectiveBitrateMbps:0} Mbps（约 {est.FrameBudgetKiB:0} KiB/帧）";
+        }
+
+        FeasibilityLevel = est.Feasibility;
+        FeasibilityBadgeText = est.Feasibility switch
+        {
+            FeasibilityLevel.Available => "可用",
+            FeasibilityLevel.Marginal => "边缘",
+            _ => "不可用"
+        };
+
+        string apkTag = !Model.IsConnected
+            ? "离线档案"
+            : (!Model.ClientApkInstalled
+                ? "未安装客户端"
+                : (Model.ClientApkVersionCode < DeviceProbeService.BundledApkVersionCode
+                    ? $"客户端 v{Model.ClientApkVersionName} (可更新)"
+                    : $"客户端 v{Model.ClientApkVersionName}"));
+
+        var parts = new List<string>
+        {
+            $"预计 {est.EstimatedFrameMs:0.0} / {est.FrameBudgetMs:0.0} ms",
+            $"本机 {est.HostLoadPercent:0}% · USB {est.UsbLoadPercent:0}% · 设备 {est.ClientLoadPercent:0}%"
+        };
+        if (est.Feasibility != FeasibilityLevel.Available)
+        {
+            parts.Add($"瓶颈：{est.BottleneckReason}");
+        }
+        parts.Add(apkTag);
+        FeasibilitySummary = string.Join(" · ", parts);
+        OnPropertyChanged(nameof(WizardButtonText));
+    }
+
+    public void RefreshFromModel()
+    {
+        _editableDisplayName = Model.DisplayName;
+        OnPropertyChanged(nameof(ShortTitle));
+        OnPropertyChanged(nameof(EditableDisplayName));
+        OnPropertyChanged(nameof(IsConnected));
+        OnPropertyChanged(nameof(CanConnect));
+        OnPropertyChanged(nameof(StatusTitle));
+        OnPropertyChanged(nameof(SupportsHdr));
+        OnPropertyChanged(nameof(EnableHdr));
+        OnPropertyChanged(nameof(HdrHint));
+        OnPropertyChanged(nameof(EnableAudio));
+        OnPropertyChanged(nameof(ColorGamutIndex));
+        OnPropertyChanged(nameof(GammaIndex));
+        OnPropertyChanged(nameof(AutoConnectOnPlug));
+        OnPropertyChanged(nameof(ResolutionItems));
+        OnPropertyChanged(nameof(RefreshRateItems));
+        OnPropertyChanged(nameof(RefreshRateHint));
+        OnPropertyChanged(nameof(SelectedResolutionIndex));
+        OnPropertyChanged(nameof(SelectedRefreshIndex));
+        OnPropertyChanged(nameof(DeviceArchiveDescription));
+        OnPropertyChanged(nameof(WizardButtonText));
+        if (!IsStreaming)
+        {
+            StatusSubtitle = BuildIdleSubtitle();
+        }
+        RecalculateEstimate();
+        NotifyCommands();
+    }
+
+    public void UpdateConnectionStatus(string subtitle)
+    {
+        if (IsStreaming)
+        {
+            StatusSubtitle = subtitle;
+        }
+    }
+
+    public void UpdateLiveTelemetry(TelemetrySample sample)
+    {
+        double totalMs = sample.TotalMs > 0 ? sample.TotalMs : (sample.EncMs + sample.LinkMs + sample.DecMs);
+        PerfMonitorSummary = $"{sample.Fps:0.0} fps · 编码 {sample.EncMs:0.0} ms · 链路 {sample.LinkMs:0.0} ms · 解码 {sample.DecMs:0.0} ms · {sample.Mbps:0} Mbps";
+        StatusSubtitle = $"{sample.Fps:0.0} fps · {totalMs:0.0} ms · {sample.Mbps:0} Mbps";
+    }
+
+    public void SetStreamingStartedState(bool testPattern)
+    {
+        IsBusy = false;
+        IsTestPattern = testPattern;
+        IsStreaming = true;
+        HasPendingChanges = false;
+        StatusSubtitle = "正在等待实时遥测...";
+        PerfMonitorSummary = "正在采集编码、链路与解码延迟曲线";
+    }
+
+    public void ResetTelemetryStatus(string? overrideSubtitle = null)
+    {
+        IsBusy = false;
+        IsStreaming = false;
+        IsTestPattern = false;
+        HasPendingChanges = false;
+        StatusSubtitle = overrideSubtitle ?? BuildIdleSubtitle();
+        PerfMonitorSummary = "连接后查看本机编码、USB 链路、设备解码延迟与实时码率曲线";
+    }
+
+    private string BuildIdleSubtitle()
+    {
+        int maxHz = Model.SupportedRefreshRates.Count > 0 ? Model.SupportedRefreshRates.Max() : 60;
+        return $"{Model.NativeWidth} × {Model.NativeHeight} · 最高 {maxHz} Hz · {Model.UsbSpeed}";
+    }
+
+    public StreamLaunchOptions BuildLaunchOptions(string? audioDevice, bool testPattern)
+    {
+        var res = (Model.SelectedResolutionIndex >= 0 && Model.SelectedResolutionIndex < Model.Resolutions.Count)
+            ? Model.Resolutions[Model.SelectedResolutionIndex]
+            : new ResolutionPreset { Width = Model.NativeWidth, Height = Model.NativeHeight };
+
+        int fps = ActiveRefreshHz;
+        bool c444 = ChromaIndex == 0;
+        bool hdr10 = EnableHdr;
+        bool mirrorMode = !CanUseVirtualDisplay || DisplayModeIndex == 1;
+        int inFlight = InFlightIndex == 1 ? 2 : 1;
+        bool enableAudio = EnableAudio;
+
+        PwVddBackend vddBackend = VddBackendIndex switch
+        {
+            1 => PwVddBackend.SudoVda,
+            2 => PwVddBackend.Sunshine,
+            _ => PwVddBackend.Auto
+        };
+
+        var est = ComputeEstimate();
+
+        return new StreamLaunchOptions
+        {
+            Device = Model,
+            Width = res.Width,
+            Height = res.Height,
+            Fps = fps,
+            Chroma444 = c444,
+            BitrateMbps = est.EffectiveBitrateMbps,
+            Hdr10 = hdr10,
+            ColorGamutMode = ColorGamutIndex,
+            GammaMode = GammaIndex,
+            MirrorMode = mirrorMode,
+            VddBackend = vddBackend,
+            InFlight = inFlight,
+            OrientationMode = OrientationMode,
+            InputMask = StreamerService.ComputeInputMask(Model),
+            EnableAudio = enableAudio,
+            AudioDevice = enableAudio ? audioDevice : null,
+            TestPattern = testPattern
+        };
+    }
+
+    public async Task ApplyTrayResolutionAsync(int index)
+    {
+        SelectedResolutionIndex = index;
+        if (IsStreaming)
+        {
+            HasPendingChanges = false;
+            await _main.StartStreamingAsync(this, testPattern: false);
+        }
+    }
+
+    public async Task ApplyTrayRefreshRateAsync(int hz)
+    {
+        var rates = SortedRefreshRates;
+        int idx = rates.IndexOf(hz);
+        if (idx >= 0) SelectedRefreshIndex = idx;
+        if (IsStreaming)
+        {
+            HasPendingChanges = false;
+            await _main.StartStreamingAsync(this, testPattern: false);
+        }
+    }
+
+    public Task ApplyTrayOrientationAsync(int modeIdx)
+    {
+        // OrientationMode setter already hot-updates pyrowave_core.dll without reconnecting!
+        OrientationMode = modeIdx;
+        return Task.CompletedTask;
+    }
+}

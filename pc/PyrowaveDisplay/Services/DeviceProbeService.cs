@@ -1,0 +1,538 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using PyrowaveDisplay.Models;
+using PyrowaveDisplay.Native;
+
+namespace PyrowaveDisplay.Services;
+
+internal static partial class DeviceProbeService
+{
+    public const string BundledApkVersionName = "1.2";
+    public const int BundledApkVersionCode = 3;
+
+    [GeneratedRegex(@"versionCode=(\d+)")]
+    private static partial Regex VersionCodeRegex();
+
+    [GeneratedRegex(@"versionName=([^\s]+)")]
+    private static partial Regex VersionNameRegex();
+
+    [GeneratedRegex(@"(\d+)x(\d+)")]
+    private static partial Regex SizeRegex();
+
+    [GeneratedRegex(@"(\d+)")]
+    private static partial Regex DigitsRegex();
+
+    [GeneratedRegex(@"fps=([\d\.]+)")]
+    private static partial Regex FpsRegex();
+
+    [GeneratedRegex(@"supportedHdrTypes=\[([^\]]+)\]")]
+    private static partial Regex HdrTypesRegex();
+
+    [GeneratedRegex(@"mBrightnessLevelsNits=\s*\[([^\]]+)\]")]
+    private static partial Regex BrightnessArrayRegex();
+
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)")]
+    private static partial Regex DecimalRegex();
+
+    public static string FindBundledApk() => FindBundledFile("usb-display-debug.apk");
+
+    public static string? FindBundledInputGrab()
+    {
+        var p = FindBundledFile("pw-input-grab");
+        return string.IsNullOrEmpty(p) ? null : p;
+    }
+
+    private static string FindBundledFile(string fileName)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int depth = 0; depth < 8 && dir is not null; depth++, dir = dir.Parent)
+        {
+            var direct = Path.Combine(dir.FullName, fileName);
+            if (File.Exists(direct)) return direct;
+        }
+        return "";
+    }
+
+    public static async Task WakeAndroidClientAsync(string serial, int timeoutMs = 2500)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return;
+        await RunProcessAsync("adb", $"-s \"{serial}\" shell am start -n org.pyrowave.usbdisplay/.MainActivity", timeoutMs).ConfigureAwait(false);
+    }
+
+    public static async Task<(bool Installed, string VersionName, int VersionCode)> ProbeApkVersionAsync(string serial)
+    {
+        var (rc, output) = await RunProcessAsync(
+            "adb",
+            $"-s \"{serial}\" shell \"dumpsys package org.pyrowave.usbdisplay | grep -E 'versionCode=|versionName=' | head -n 2\"",
+            6000).ConfigureAwait(false);
+        if (rc != 0 && string.IsNullOrWhiteSpace(output)) return (false, "", 0);
+
+        bool installed = false;
+        string verName = "";
+        int verCode = 0;
+        foreach (var rawLine in output.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Contains("versionCode="))
+            {
+                var mc = VersionCodeRegex().Match(line);
+                if (mc.Success)
+                {
+                    installed = true;
+                    verCode = int.Parse(mc.Groups[1].Value, CultureInfo.InvariantCulture);
+                }
+            }
+            else if (line.Contains("versionName="))
+            {
+                var mv = VersionNameRegex().Match(line);
+                if (mv.Success)
+                {
+                    installed = true;
+                    verName = mv.Groups[1].Value.Trim();
+                }
+            }
+        }
+        return (installed, verName, verCode);
+    }
+
+    public static async Task<(bool Success, string Message)> InstallOrUpdateApkAsync(
+        string serial,
+        string apkPath,
+        Action<string>? onStatus = null)
+    {
+        if (string.IsNullOrWhiteSpace(apkPath) || !File.Exists(apkPath))
+            return (false, "未找到 usb-display-debug.apk");
+
+        onStatus?.Invoke("正在通过 ADB 安装客户端...");
+        var (rc, output) = await RunProcessAsync("adb", $"-s \"{serial}\" install -r \"{apkPath}\"", 45000).ConfigureAwait(false);
+        if (rc == 0 && output.Contains("Success", StringComparison.OrdinalIgnoreCase))
+            return (true, "安装成功");
+
+        if (output.Contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", StringComparison.OrdinalIgnoreCase))
+        {
+            onStatus?.Invoke("签名不一致，正在卸载旧版并重新安装...");
+            await RunProcessAsync("adb", $"-s \"{serial}\" uninstall org.pyrowave.usbdisplay", 20000).ConfigureAwait(false);
+            var (rc2, out2) = await RunProcessAsync("adb", $"-s \"{serial}\" install \"{apkPath}\"", 45000).ConfigureAwait(false);
+            if (rc2 == 0 && out2.Contains("Success", StringComparison.OrdinalIgnoreCase))
+                return (true, "卸载旧版并重装成功");
+            return (false, string.IsNullOrWhiteSpace(out2) ? $"安装失败 (exit {rc2})" : out2.Trim());
+        }
+
+        return (false, string.IsNullOrWhiteSpace(output) ? $"安装失败 (exit {rc})" : output.Trim());
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunProcessAsync(string exe, string args, int timeoutMs = 8000)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = exe,
+                Arguments = args,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            using var proc = Process.Start(psi);
+            if (proc is null) return (-1, "");
+            Win32Interop.AttachChildProcess(proc);
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            var waitTask = proc.WaitForExitAsync();
+
+            var completed = await Task.WhenAny(waitTask, Task.Delay(timeoutMs)).ConfigureAwait(false);
+            if (completed != waitTask)
+            {
+                try { proc.Kill(true); } catch { }
+                // Observe stream tasks so no unobserved task exceptions escape
+                _ = stdoutTask.ContinueWith(static _ => { }, TaskContinuationOptions.ExecuteSynchronously);
+                _ = stderrTask.ContinueWith(static _ => { }, TaskContinuationOptions.ExecuteSynchronously);
+                return (-2, "");
+            }
+
+            var output = await stdoutTask.ConfigureAwait(false);
+            var err = await stderrTask.ConfigureAwait(false);
+            return (proc.ExitCode, string.IsNullOrEmpty(err) ? output : output + "\n" + err);
+        }
+        catch (Exception ex)
+        {
+            return (-1, ex.Message);
+        }
+    }
+
+    // ---- Native host capability probing via pyrowave_core.dll ----
+
+    private sealed class HostProbeCollector
+    {
+        public readonly HostEnvironmentInfo Info = new();
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnDisplayEnumerated(PyrowaveCoreNative.PwDisplayInfo* d, nint userData)
+    {
+        if (d is null || userData == 0) return;
+        try
+        {
+            if (GCHandle.FromIntPtr(userData).Target is not HostProbeCollector col) return;
+            string output = PyrowaveCoreNative.ReadFixedUtf8(d->OutputNameUtf8, 64);
+            string adapter = PyrowaveCoreNative.ReadFixedUtf8(d->AdapterNameUtf8, 128);
+            string prim = d->IsPrimary != 0 ? " [主屏]" : "";
+            string hdr = d->HdrActive != 0 ? " HDR" : "";
+            col.Info.Displays.Add($"[{d->Index}] {d->Width}×{d->Height} ({d->Left},{d->Top}){prim}{hdr} · {output} · GPU: {adapter}");
+            if (string.IsNullOrEmpty(col.Info.PrimaryGpuName) && !string.IsNullOrEmpty(adapter))
+            {
+                col.Info.PrimaryGpuName = adapter;
+            }
+        }
+        catch { }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnAudioDeviceEnumerated(PyrowaveCoreNative.PwAudioDeviceInfo* a, nint userData)
+    {
+        if (a is null || userData == 0) return;
+        try
+        {
+            if (GCHandle.FromIntPtr(userData).Target is not HostProbeCollector col) return;
+            string name = PyrowaveCoreNative.ReadFixedUtf8(a->NameUtf8, 256);
+            if (!string.IsNullOrEmpty(name))
+            {
+                col.Info.AudioDevices.Add(a->IsDefault != 0 ? $"{name} [默认]" : name);
+            }
+        }
+        catch { }
+    }
+
+    private static string FormatVddStatus(byte present, byte openable, uint error)
+    {
+        if (present == 0) return "未安装";
+        if (openable != 0) return "已就绪";
+        return error == 5 ? "已安装（需管理员权限）" : $"已安装（错误码 {error}）";
+    }
+
+    public static Task<HostEnvironmentInfo> ProbeHostAsync() => Task.Run(ProbeHostNative);
+
+    private static unsafe HostEnvironmentInfo ProbeHostNative()
+    {
+        var collector = new HostProbeCollector();
+        collector.Info.HasProbed = true;
+        if (!PyrowaveCoreNative.TryCheckDllLoaded(out var err))
+        {
+            collector.Info.CoreDllAvailable = false;
+            collector.Info.CoreDllStatus = err;
+            collector.Info.SunshineVddStatus = "核心库未加载";
+            collector.Info.SudoVdaStatus = "核心库未加载";
+            ProbeOptionalHostDrivers(collector.Info);
+            return collector.Info;
+        }
+
+        collector.Info.CoreDllAvailable = true;
+        collector.Info.CoreDllStatus = $"pyrowave_core.dll (ABI v{PyrowaveCoreNative.ExpectedAbiVersion})";
+
+        var gch = GCHandle.Alloc(collector);
+        try
+        {
+            nint ptr = GCHandle.ToIntPtr(gch);
+            PyrowaveCoreNative.pw_probe_displays(&OnDisplayEnumerated, ptr);
+            PyrowaveCoreNative.pw_probe_audio_devices(&OnAudioDeviceEnumerated, ptr);
+
+            var vdd = new PyrowaveCoreNative.PwVddStatus
+            {
+                StructSize = (uint)sizeof(PyrowaveCoreNative.PwVddStatus)
+            };
+            if (PyrowaveCoreNative.pw_probe_vdd_status(&vdd) == (int)PwErrorCode.Ok)
+            {
+                collector.Info.SunshinePresent = vdd.SunshinePresent != 0;
+                collector.Info.SunshineOpenable = vdd.SunshineOpenable != 0;
+                collector.Info.SunshineVddStatus = FormatVddStatus(vdd.SunshinePresent, vdd.SunshineOpenable, vdd.SunshineError);
+
+                collector.Info.SudoVdaPresent = vdd.SudoVdaPresent != 0;
+                collector.Info.SudoVdaOpenable = vdd.SudoVdaOpenable != 0;
+                collector.Info.SudoVdaError = vdd.SudoVdaError;
+                collector.Info.SudoVdaStatus = FormatVddStatus(vdd.SudoVdaPresent, vdd.SudoVdaOpenable, vdd.SudoVdaError);
+            }
+        }
+        catch (Exception ex)
+        {
+            collector.Info.CoreDllStatus = $"探测异常: {ex.Message}";
+        }
+        finally
+        {
+            gch.Free();
+        }
+
+        ProbeOptionalHostDrivers(collector.Info);
+        return collector.Info;
+    }
+
+    private static void ProbeOptionalHostDrivers(HostEnvironmentInfo info)
+    {
+        // Steam Streaming Speakers: check active WASAPI render endpoint or started PnP device node.
+        bool steamEndpoint = info.AudioDevices.Any(a =>
+            a.Contains("Steam Streaming Speakers", StringComparison.OrdinalIgnoreCase));
+        if (steamEndpoint)
+        {
+            info.SteamAudioInstalled = true;
+            info.SteamAudioStatus = "已就绪";
+        }
+        else
+        {
+            var (present, started, problem) = Win32Interop.ProbePnpDriverByHardwareId(
+                Win32Interop.GuidDevClassMedia, "ROOT\\SteamStreamingSpeakers");
+            info.SteamAudioInstalled = present && started;
+            info.SteamAudioStatus = !present
+                ? "未安装"
+                : (started ? "已就绪" : $"已安装但未启用（状态码 {problem}）");
+        }
+
+        // VirtualPTP: check named pipe or started UMDF HID device node.
+        if (Win32Interop.IsNamedPipeAvailable(@"\\.\pipe\T650VirtualPtpPipe"))
+        {
+            info.VirtualPtpInstalled = true;
+            info.VirtualPtpStatus = "已就绪";
+        }
+        else
+        {
+            var (present, started, problem) = Win32Interop.ProbePnpDriverByHardwareId(
+                Win32Interop.GuidDevClassHidClass, "Root\\T650VirtualPtp");
+            info.VirtualPtpInstalled = present && started;
+            info.VirtualPtpStatus = !present
+                ? "未安装"
+                : (started ? "已就绪" : $"已安装但未就绪（状态码 {problem}）");
+        }
+    }
+
+    // ---- ADB Android device probing (in-place merge preserves existing DeviceProfile instances) ----
+
+    public static async Task<List<DeviceProfile>> ProbeAndMergeDevicesAsync(DeviceRegistryFile registry)
+    {
+        foreach (var d in registry.Devices) d.IsConnected = false;
+
+        var (rc, devOut) = await RunProcessAsync("adb", "devices -l", 6000).ConfigureAwait(false);
+        if (rc != 0) return registry.Devices;
+
+        var serials = new List<string>();
+        foreach (var rawLine in devOut.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (string.IsNullOrEmpty(line) || line.StartsWith("List of") || line.StartsWith("*")) continue;
+            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2 && parts[1] == "device")
+            {
+                serials.Add(parts[0]);
+            }
+        }
+
+        foreach (var serial in serials)
+        {
+            var probed = await ProbeSingleDeviceAsync(serial).ConfigureAwait(false);
+            if (probed is null) continue;
+
+            var existing = registry.Devices.FirstOrDefault(d =>
+                string.Equals(d.Serial, serial, StringComparison.OrdinalIgnoreCase));
+
+            if (existing is not null)
+            {
+                existing.Model = probed.Model;
+                existing.MarketName = probed.MarketName;
+                if (string.IsNullOrWhiteSpace(existing.DisplayName)) existing.DisplayName = probed.DisplayName;
+                if (string.IsNullOrWhiteSpace(existing.MonitorGuid)) existing.MonitorGuid = probed.MonitorGuid;
+                existing.AndroidVersion = probed.AndroidVersion;
+                existing.UsbSpeed = probed.UsbSpeed;
+                existing.NativeWidth = probed.NativeWidth;
+                existing.NativeHeight = probed.NativeHeight;
+                existing.DensityDpi = probed.DensityDpi;
+                existing.PhysicalWidthMm = probed.PhysicalWidthMm;
+                existing.PhysicalHeightMm = probed.PhysicalHeightMm;
+                existing.CurrentRefreshHz = probed.CurrentRefreshHz;
+                existing.SupportedRefreshRates = probed.SupportedRefreshRates;
+                existing.SupportsHdr = probed.SupportsHdr;
+                existing.HdrFormats = probed.HdrFormats;
+                existing.MaxLuminanceNits = probed.MaxLuminanceNits;
+                existing.ColorDepthBits = probed.ColorDepthBits;
+                existing.Resolutions = probed.Resolutions;
+                existing.LastSeenUtc = DateTime.UtcNow;
+                existing.IsConnected = true;
+                existing.ClientApkInstalled = probed.ClientApkInstalled;
+                existing.ClientApkVersionName = probed.ClientApkVersionName;
+                existing.ClientApkVersionCode = probed.ClientApkVersionCode;
+            }
+            else
+            {
+                probed.IsConnected = true;
+                registry.Devices.Insert(0, probed);
+            }
+        }
+
+        ProfileHelper.SaveRegistry(registry);
+        return registry.Devices;
+    }
+
+    private static async Task<DeviceProfile?> ProbeSingleDeviceAsync(string serial)
+    {
+        var cmd = $"-s \"{serial}\" shell \"" +
+                  "echo MARKET=$(getprop ro.product.marketname); " +
+                  "echo MODEL=$(getprop ro.product.model); " +
+                  "echo BRAND=$(getprop ro.product.manufacturer); " +
+                  "echo ANDROID=$(getprop ro.build.version.release); " +
+                  "echo SPEED=$(cat /sys/class/udc/*/current_speed 2>/dev/null | head -n 1); " +
+                  "wm size; wm density; " +
+                  "dumpsys package org.pyrowave.usbdisplay | grep -E 'versionCode=|versionName=' | head -n 2; " +
+                  "dumpsys display | grep -E 'DisplayModeRecord|desiredMaxLuminance|mHdrCapabilities|mBrightnessLevelsNits' | head -n 14\"";
+
+        var (rc, output) = await RunProcessAsync("adb", cmd, 8000).ConfigureAwait(false);
+        if (rc != 0 && string.IsNullOrWhiteSpace(output)) return null;
+
+        string market = "", model = "", brand = "", android = "", speed = "";
+        int physW = 1920, physH = 1080, dpi = 320;
+        bool apkInstalled = false;
+        string apkVerName = "";
+        int apkVerCode = 0;
+        var rates = new SortedSet<int>();
+        var hdrFormats = new HashSet<string>();
+        int maxNits = 0;
+
+        foreach (var rawLine in output.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.StartsWith("MARKET=")) market = line["MARKET=".Length..].Trim();
+            else if (line.StartsWith("MODEL=")) model = line["MODEL=".Length..].Trim();
+            else if (line.StartsWith("BRAND=")) brand = line["BRAND=".Length..].Trim();
+            else if (line.StartsWith("ANDROID=")) android = line["ANDROID=".Length..].Trim();
+            else if (line.StartsWith("SPEED=")) speed = line["SPEED=".Length..].Trim();
+            else if (line.Contains("versionCode="))
+            {
+                var mc = VersionCodeRegex().Match(line);
+                if (mc.Success)
+                {
+                    apkInstalled = true;
+                    apkVerCode = int.Parse(mc.Groups[1].Value, CultureInfo.InvariantCulture);
+                }
+            }
+            else if (line.Contains("versionName="))
+            {
+                var mv = VersionNameRegex().Match(line);
+                if (mv.Success)
+                {
+                    apkInstalled = true;
+                    apkVerName = mv.Groups[1].Value.Trim();
+                }
+            }
+            else if (line.Contains("Physical size:"))
+            {
+                var m = SizeRegex().Match(line);
+                if (m.Success)
+                {
+                    physW = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                    physH = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                }
+            }
+            else if (line.Contains("Physical density:"))
+            {
+                var m = DigitsRegex().Match(line);
+                if (m.Success) dpi = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+            }
+            else if (line.Contains("DisplayModeRecord"))
+            {
+                var mf = FpsRegex().Match(line);
+                if (mf.Success && double.TryParse(mf.Groups[1].Value, CultureInfo.InvariantCulture, out var f))
+                {
+                    int hz = (int)Math.Round(f);
+                    if (hz >= 24 && hz <= 240) rates.Add(hz);
+                }
+                var mhdr = HdrTypesRegex().Match(line);
+                if (mhdr.Success)
+                {
+                    foreach (var tok in mhdr.Groups[1].Value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        if (int.TryParse(tok.Trim(), out var t))
+                        {
+                            if (t == 1) hdrFormats.Add("Dolby Vision");
+                            else if (t == 2) hdrFormats.Add("HDR10");
+                            else if (t == 3) hdrFormats.Add("HLG");
+                            else if (t == 4) hdrFormats.Add("HDR10+");
+                        }
+                    }
+                }
+            }
+            else if (line.Contains("mBrightnessLevelsNits="))
+            {
+                var mArr = BrightnessArrayRegex().Match(line);
+                if (mArr.Success)
+                {
+                    foreach (Match m in DecimalRegex().Matches(mArr.Groups[1].Value))
+                    {
+                        if (double.TryParse(m.Value, CultureInfo.InvariantCulture, out var nits) && nits <= 10000)
+                        {
+                            maxNits = Math.Max(maxNits, (int)Math.Round(nits));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (rates.Count == 0) rates.Add(60);
+        int landW = Math.Max(physW, physH);
+        int landH = Math.Min(physW, physH);
+        int physWidthMm = dpi > 0 ? (int)Math.Round(landW / (double)dpi * 25.4) : 260;
+        int physHeightMm = dpi > 0 ? (int)Math.Round(landH / (double)dpi * 25.4) : 170;
+
+        string friendly = !string.IsNullOrWhiteSpace(market)
+            ? market
+            : (!string.IsNullOrWhiteSpace(brand) && !model.StartsWith(brand, StringComparison.OrdinalIgnoreCase)
+                ? $"{brand} {model}"
+                : model);
+        if (string.IsNullOrWhiteSpace(friendly)) friendly = $"Android ({serial})";
+
+        bool supportsHdr = hdrFormats.Count > 0;
+        if (supportsHdr && maxNits < 400) maxNits = 800;
+
+        string usbLabel = speed switch
+        {
+            "super-speed-plus" => "USB 3.2 (10+ Gbps)",
+            "super-speed" => "USB 3.x (5 Gbps)",
+            "high-speed" => "USB 2.0 (480 Mbps)",
+            _ => string.IsNullOrEmpty(speed) ? "USB 已连接" : speed
+        };
+
+        return new DeviceProfile
+        {
+            Serial = serial,
+            Model = model,
+            MarketName = friendly,
+            DisplayName = friendly,
+            MonitorGuid = ProfileHelper.DeriveStableGuid(serial).ToString("D"),
+            AndroidVersion = android,
+            UsbSpeed = usbLabel,
+            NativeWidth = landW,
+            NativeHeight = landH,
+            DensityDpi = dpi,
+            PhysicalWidthMm = physWidthMm,
+            PhysicalHeightMm = physHeightMm,
+            CurrentRefreshHz = rates.Contains(120) ? 120 : rates.Max,
+            SupportedRefreshRates = rates.ToList(),
+            SupportsHdr = supportsHdr,
+            HdrFormats = hdrFormats.OrderBy(x => x).ToList(),
+            MaxLuminanceNits = supportsHdr ? maxNits : 0,
+            ColorDepthBits = supportsHdr ? 10 : 8,
+            LastSeenUtc = DateTime.UtcNow,
+            ClientApkInstalled = apkInstalled,
+            ClientApkVersionName = apkVerName,
+            ClientApkVersionCode = apkVerCode,
+            Resolutions = ProfileHelper.BuildResolutions(landW, landH)
+        };
+    }
+}

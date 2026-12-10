@@ -1,0 +1,26 @@
+# Android / Gradle build outputs
+.gradle/
+.idea/
+.cxx/
+build/
+app/build/
+local.properties
+*.iml
+usb-display-debug.apk
+pw-input-grab
+
+# Windows / MSVC / .NET build outputs
+dist/
+pc/build/
+pc/PyrowaveDisplay/bin/
+pc/PyrowaveDisplay/obj/
+.vs/
+*.pdb
+*.user
+*.suo
+
+# Runtime state & OS metadata
+usb-display-devices.json
+*.log
+Thumbs.db
+.DS_Store

@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(usbdisplay LANGUAGES C)
+
+if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
+    message(FATAL_ERROR "The bundled PyroWave decoder requires Android arm64-v8a")
+endif()
+
+set(codec_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/pyrowave")
+set(codec_lib "${codec_dir}/${ANDROID_ABI}/libpyrowave-shared.so")
+file(SHA256 "${codec_lib}" codec_sha256)
+if(NOT codec_sha256 STREQUAL "e1de57b8a0da576585197df3994a072e454f7088e963ec09ca7e3b236b0865f2")
+    message(FATAL_ERROR "Bundled PyroWave library failed its SHA-256 check")
+endif()
+add_library(pyrowave SHARED IMPORTED)
+set_target_properties(pyrowave PROPERTIES IMPORTED_LOCATION "${codec_lib}")
+
+add_library(usbdisplay SHARED decoder.c)
+target_compile_features(usbdisplay PRIVATE c_std_11)
+target_compile_options(usbdisplay PRIVATE -Wall -Wextra -Werror -O2 -fvisibility=hidden)
+target_include_directories(usbdisplay PRIVATE "${codec_dir}")
+target_link_libraries(usbdisplay PRIVATE pyrowave android nativewindow vulkan log)

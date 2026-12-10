@@ -1,0 +1,13 @@
+# PyroWave Android dependency
+
+The arm64-v8a library and C API header are vendored so Windows and Linux builds can link the same codec offline. CMake verifies the library SHA-256 and imports the ELF directly. The app loads `usbdisplay`, which links to `libpyrowave-shared.so`, `libandroid.so` and `libnativewindow.so`. The codec loads Vulkan at runtime and uses the device driver's compute subgroup operations and subgroup size control. Readback synchronizes with the GPU once per frame, then the CPU converts full-range BT.709 planar YUV to RGBA. USB bandwidth, CPU memory bandwidth, GPU synchronization and Surface backpressure all affect achievable frame rate.
+
+| Artifact | Source | SHA-256 |
+| --- | --- | --- |
+| Release APK | `alantian/moonlight-android` tag `v12.2-vibe.6`, commit `1635421f2da7943f3ee65133252dcc80cf3a6e28`, `moonlight-v12.2-vibe.6-nonRoot-debug.apk` | `d172fbb788f0ca6b9f275ae07852ac395a0d580147d0e18ca0c52077d966d1b1` |
+| `arm64-v8a/libpyrowave-shared.so` | ZIP member `lib/arm64-v8a/libpyrowave-shared.so` in that APK | `e1de57b8a0da576585197df3994a072e454f7088e963ec09ca7e3b236b0865f2` |
+| `pyrowave.h` | `codec/src/pyrowave.h` in its `alantian/moonlight-pyrowave` submodule, commit `a309a7d07678de8f27675f5135a9f247e56b334d`, C API 1.0.0 | `ea0d501bc9a9f23c996206419fbdf42e94145c8512b3c677f3b024fe179d3171` |
+
+To obtain the same bytes, download the release APK, check its SHA-256, extract the indicated ZIP member and download the header from the pinned revision. On Windows, `Get-FileHash -Algorithm SHA256` checks each file and `tar.exe -xf <apk> lib/arm64-v8a/libpyrowave-shared.so` extracts the library. The ELF records NDK r29, platform 21 and build ID `92178fdcde38d0cbf5d4192a7672f6cf7ada6c86`. The standalone JNI library uses the app's own NDK and minimum API. [Release APK](https://github.com/alantian/moonlight-android/releases/download/v12.2-vibe.6/moonlight-v12.2-vibe.6-nonRoot-debug.apk) · [Exact header](https://raw.githubusercontent.com/alantian/moonlight-pyrowave/a309a7d07678de8f27675f5135a9f247e56b334d/codec/src/pyrowave.h)
+
+The source distribution documents upstream PyroWave `a32b05e03d70826b19d4d11ff74fe166ed74371b`, the applied patches and third-party revisions. Its Android makefile identifies every source linked into the codec. Notices for this library ship in the APK under `assets/pyrowave-notices.txt`. [Pinned source and patches](https://github.com/alantian/moonlight-pyrowave/tree/a309a7d07678de8f27675f5135a9f247e56b334d/codec) · [Codec source list](https://github.com/alantian/moonlight-pyrowave/blob/a309a7d07678de8f27675f5135a9f247e56b334d/build/Android.mk)

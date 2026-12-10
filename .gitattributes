@@ -1,2 +1,23 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Keep shell scripts and Gradle wrapper LF so WSL/Linux can execute them directly
+*.sh text eol=lf
+gradlew text eol=lf
+
+# Windows scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+gradlew.bat text eol=crlf
+
+# Binary assets and prebuilt driver/codec artifacts
+*.apk binary
+*.so binary
+*.dll binary
+*.exe binary
+*.sys binary
+*.cat binary
+*.cer binary
+*.ico binary
+*.jar binary
+*.pwd binary
