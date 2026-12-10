@@ -455,7 +455,7 @@ bool VirtualDisplaySession::create_sunshine(const VirtualDisplayConfig &cfg, std
 
     const int w = std::clamp(cfg.width, 320, 4096);
     const int h_px = std::clamp(cfg.height, 200, 4096);
-    const int fps = std::clamp(cfg.refresh_hz, 1, 240);
+    const int fps = std::clamp(cfg.refresh_hz, 1, 480);
 
     // Physical dimensions in mm (from device DPI when available, else proportional ~300mm).
     const uint32_t phys_w_mm = cfg.physical_width_mm >= 20 ? std::clamp<uint32_t>(cfg.physical_width_mm, 20, 2550) : 300u;
@@ -538,7 +538,7 @@ bool VirtualDisplaySession::create_sudovda(const VirtualDisplayConfig &cfg, std:
     SudoAddParams params{};
     params.width = static_cast<UINT>(std::clamp(cfg.width, 320, 4096));
     params.height = static_cast<UINT>(std::clamp(cfg.height, 200, 4096));
-    params.refresh_rate = static_cast<UINT>(std::clamp(cfg.refresh_hz, 1, 240));
+    params.refresh_rate = static_cast<UINT>(std::clamp(cfg.refresh_hz, 1, 480));
     params.monitor_guid = mon_guid;
     std::strncpy(params.device_name, cfg.display_name.c_str(), sizeof(params.device_name) - 1);
     std::strncpy(params.serial_number,

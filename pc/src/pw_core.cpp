@@ -434,11 +434,13 @@ struct PwSession {
             int vdd_w = 0, vdd_h = 0;
             compute_virtual_size(opt_, dev_w, dev_h, vdd_w, vdd_h);
 
+            const int vdd_refresh_hz = std::clamp(opt_.fps * 2, 1, 480);
+
             usbdisplay::VirtualDisplayConfig vcfg{};
             vcfg.backend = opt_.vdd_backend;
             vcfg.width = vdd_w;
             vcfg.height = vdd_h;
-            vcfg.refresh_hz = opt_.fps;
+            vcfg.refresh_hz = vdd_refresh_hz;
             vcfg.physical_width_mm = opt_.phys_width_mm;
             vcfg.physical_height_mm = opt_.phys_height_mm;
             vcfg.render_adapter_luid = initial_displays[0].adapter_luid;
@@ -453,24 +455,41 @@ struct PwSession {
             }
 
             {
-                char msg[160];
-                std::snprintf(msg, sizeof(msg), "正在新建虚拟扩展副屏 (%dx%d @ %dHz)...", vdd_w, vdd_h, opt_.fps);
+                char msg[180];
+                std::snprintf(msg, sizeof(msg), "正在新建虚拟扩展副屏 (%dx%d @ %dHz 声明 / %dfps 推流)...",
+                              vdd_w, vdd_h, vcfg.refresh_hz, opt_.fps);
                 log(PW_LOG_INFO, msg);
             }
 
             std::string vdd_err;
             if (!vdd.create(vcfg, 6000, vdd_err)) {
-                log(PW_LOG_ERROR, "创建虚拟扩展屏失败: " + vdd_err);
-                set_state(PW_STATE_ERROR, PW_ERR_INTERNAL, vdd_err);
-                running_.store(false, std::memory_order_release);
-                return;
+                if (vcfg.refresh_hz > opt_.fps) {
+                    char msg[220];
+                    std::snprintf(msg, sizeof(msg),
+                                  "以 %dHz 声明虚拟副屏失败（%s），回退到 %dHz 重试...",
+                                  vcfg.refresh_hz, vdd_err.c_str(), opt_.fps);
+                    log(PW_LOG_WARN, msg);
+                    vcfg.refresh_hz = opt_.fps;
+                    vdd_err.clear();
+                    if (!vdd.create(vcfg, 6000, vdd_err)) {
+                        log(PW_LOG_ERROR, "创建虚拟扩展屏失败: " + vdd_err);
+                        set_state(PW_STATE_ERROR, PW_ERR_INTERNAL, vdd_err);
+                        running_.store(false, std::memory_order_release);
+                        return;
+                    }
+                } else {
+                    log(PW_LOG_ERROR, "创建虚拟扩展屏失败: " + vdd_err);
+                    set_state(PW_STATE_ERROR, PW_ERR_INTERNAL, vdd_err);
+                    running_.store(false, std::memory_order_release);
+                    return;
+                }
             }
 
             {
                 char msg[256];
                 std::snprintf(msg, sizeof(msg), "已通过 [%s] 创建虚拟副屏: %s (%dx%d @ %dHz)",
                               vdd.backend_name(), wide_to_utf8(vdd.gdi_device_name()).c_str(),
-                              vdd_w, vdd_h, opt_.fps);
+                              vdd_w, vdd_h, vcfg.refresh_hz);
                 log(PW_LOG_INFO, msg);
             }
 
