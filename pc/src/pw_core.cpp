@@ -585,7 +585,7 @@ struct PwSession {
                 // Hard rule: explicitly turn off Windows HDR on virtual display when --sdr / hdr_mode == -1.
                 if (usbdisplay::set_display_hdr_enabled(vdd.output_adapter_luid(), vdd.output_target_id(), false)) {
                     log(PW_LOG_INFO, "已为虚拟副屏关闭 Windows HDR 模式（强制 SDR）。");
-                    sleep_ms(250);
+                    sleep_ms(350);
                 }
             }
         }
@@ -821,19 +821,59 @@ struct PwSession {
             }
 
             bool got_initial = false;
+            bool init_need_rebuild = false;
             uint64_t pattern_frame_idx = 0;
             if (opt_.test_pattern) {
                 capture.render_test_pattern(pattern_frame_idx++);
                 got_initial = true;
             } else {
-                auto init_deadline = Clock::now() + std::chrono::seconds(3);
+                auto init_deadline = Clock::now() + std::chrono::seconds(5);
+                int init_access_lost_count = 0;
                 while (!stop_flag_.load(std::memory_order_acquire) && Clock::now() < init_deadline) {
                     auto st = capture.acquire(100, false, err);
                     if (st == usbdisplay::CaptureStatus::FrameReady) {
                         got_initial = true;
                         break;
                     }
-                    if (st == usbdisplay::CaptureStatus::AccessLost || st == usbdisplay::CaptureStatus::Error) {
+                    if (st == usbdisplay::CaptureStatus::AccessLost) {
+                        init_access_lost_count++;
+                        log(PW_LOG_DEBUG, "[DXGI] 首帧抓取遇到 AccessLost（" + err +
+                                          "，secure_desktop=" + (usbdisplay::is_secure_desktop_active() ? "1" : "0") +
+                                          "，第 " + std::to_string(init_access_lost_count) + " 次），尝试原地重建抓取...");
+                        if (init_access_lost_count > 3) {
+                            init_need_rebuild = true;
+                            break;
+                        }
+                        bool mode_changed = false;
+                        std::string re_err;
+                        bool reacquired = false;
+                        auto re_deadline = Clock::now() + std::chrono::milliseconds(1500);
+                        while (!stop_flag_.load(std::memory_order_acquire) && Clock::now() < re_deadline) {
+                            if (capture.reacquire_duplication(disp, use_hdr, mode_changed, re_err)) {
+                                if (mode_changed) {
+                                    err = re_err;
+                                    init_need_rebuild = true;
+                                } else {
+                                    reacquired = true;
+                                }
+                                break;
+                            }
+                            if (usbdisplay::is_secure_desktop_active()) {
+                                // Pause disconnect timer while local UAC/Lock screen is active.
+                                if (has_disconnect_timer) disconnect_since = Clock::now();
+                                re_deadline = Clock::now() + std::chrono::milliseconds(1500);
+                                init_deadline = Clock::now() + std::chrono::seconds(5);
+                            }
+                            sleep_ms(150);
+                        }
+                        if (reacquired) {
+                            continue;
+                        }
+                        if (!re_err.empty()) err = re_err;
+                        init_need_rebuild = true;
+                        break;
+                    }
+                    if (st == usbdisplay::CaptureStatus::Error) {
                         break;
                     }
                 }
@@ -841,7 +881,7 @@ struct PwSession {
             if (stop_flag_.load(std::memory_order_acquire)) break;
             if (!got_initial) {
                 log(PW_LOG_WARN, "未获取到首帧画面（" + (err.empty() ? std::string("超时") : err) + "），重试...");
-                sleep_ms(500);
+                sleep_ms(init_need_rebuild ? 250 : 500);
                 continue;
             }
 
@@ -986,6 +1026,7 @@ struct PwSession {
             std::deque<Clock::time_point> pending_sends;
             bool stream_broken = false;
             bool need_pipeline_rebuild = false;
+            int consecutive_access_lost = 0;
 
             auto apply_pending_hot_updates = [&]() {
                 bool do_orient = false, do_mask = false, do_color = false, do_audio_buf = false;
@@ -1157,6 +1198,13 @@ struct PwSession {
                     // Keep the TCP video/control/audio connections and virtual display alive and
                     // attempt in-place DXGI duplication recovery instead of dropping the session.
                     input_injector.reset_all();
+                    consecutive_access_lost++;
+                    const bool on_secure_desk = usbdisplay::is_secure_desktop_active();
+                    if (!on_secure_desk && consecutive_access_lost >= 3) {
+                        log(PW_LOG_INFO, "连续多次遇到显示访问重置（" + err + "），正在重建 D3D11 抓取与编码管线...");
+                        need_pipeline_rebuild = true;
+                        break;
+                    }
                     log(PW_LOG_INFO, "检测到系统安全桌面（如全屏 UAC）或显示切换（" + err + "），保持连接并等待恢复画面...");
 
                     bool recovered = false;
@@ -1241,6 +1289,7 @@ struct PwSession {
                     break;
                 }
 
+                consecutive_access_lost = 0;
                 next_frame_time = Clock::now() + frame_interval;
 
                 auto t0 = Clock::now();

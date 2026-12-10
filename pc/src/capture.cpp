@@ -536,12 +536,52 @@ std::vector<GpuAdapterInfo> enumerate_gpu_adapters() {
     return result;
 }
 
+namespace {
+
+void ensure_thread_per_monitor_dpi() {
+    using SetThreadDpiAwarenessContextFn = DPI_AWARENESS_CONTEXT(WINAPI *)(DPI_AWARENESS_CONTEXT);
+    static SetThreadDpiAwarenessContextFn fn = []() -> SetThreadDpiAwarenessContextFn {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        return u32 ? reinterpret_cast<SetThreadDpiAwarenessContextFn>(
+                         GetProcAddress(u32, "SetThreadDpiAwarenessContext"))
+                   : nullptr;
+    }();
+    if (fn) {
+        fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+HRESULT create_duplication_for_output(ID3D11Device *device,
+                                      IDXGIOutput *output,
+                                      IDXGIOutput1 *output1,
+                                      bool capture_hdr_fp16,
+                                      ComPtr<IDXGIOutputDuplication> &dupl_out) {
+    dupl_out.Reset();
+    if (capture_hdr_fp16) {
+        ComPtr<IDXGIOutput5> output5;
+        if (SUCCEEDED(output->QueryInterface(IID_PPV_ARGS(&output5)))) {
+            static const DXGI_FORMAT hdr_formats[] = {
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+            };
+            HRESULT hr = output5->DuplicateOutput1(
+                device, 0, static_cast<UINT>(std::size(hdr_formats)), hdr_formats, &dupl_out);
+            if (SUCCEEDED(hr)) return hr;
+        }
+    }
+    // For SDR (and as HDR fallback), IDXGIOutput1::DuplicateOutput lets DWM convert any 8/10-bit/WCG/ACM
+    // desktop surface cleanly to B8G8R8A8_UNORM without DuplicateOutput1 strict-format ACCESS_LOST kicks.
+    return output1->DuplicateOutput(device, &dupl_out);
+}
+
+} // namespace
+
 bool is_secure_desktop_active() {
-    HDESK hdesk = OpenInputDesktop(0, FALSE, GENERIC_READ);
+    HDESK hdesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
     if (!hdesk) {
         // Non-SYSTEM processes receive ERROR_ACCESS_DENIED when Windows switches to the
         // Winlogon Secure Desktop (full-screen UAC prompt, Ctrl+Alt+Del, Lock screen).
-        return true;
+        return GetLastError() == ERROR_ACCESS_DENIED;
     }
     wchar_t name[128] = {};
     DWORD needed = 0;
@@ -596,6 +636,7 @@ bool DesktopCapture::init(const DisplayInfo &display,
                           bool capture_hdr_fp16,
                           std::string &error_out) {
     shutdown();
+    ensure_thread_per_monitor_dpi();
     draw_cursor_ = draw_cursor;
     is_fp16_ = false;
     tex_format_ = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -608,22 +649,44 @@ bool DesktopCapture::init(const DisplayInfo &display,
     }
 
     ComPtr<IDXGIAdapter1> adapter;
-    hr = factory->EnumAdapters1(display.adapter_index, &adapter);
-    if (FAILED(hr)) {
-        error_out = hr_str("EnumAdapters1 failed", hr);
-        return false;
+    ComPtr<IDXGIOutput> output;
+
+    // Resolve output by GDI DeviceName first (immune to adapter/output index shifts during setup).
+    if (!display.output_name.empty()) {
+        for (UINT a = 0;; a++) {
+            ComPtr<IDXGIAdapter1> cand_adapter;
+            if (factory->EnumAdapters1(a, &cand_adapter) == DXGI_ERROR_NOT_FOUND) break;
+            for (UINT o = 0;; o++) {
+                ComPtr<IDXGIOutput> cand_out;
+                if (cand_adapter->EnumOutputs(o, &cand_out) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC od{};
+                if (SUCCEEDED(cand_out->GetDesc(&od)) &&
+                    _wcsicmp(od.DeviceName, display.output_name.c_str()) == 0) {
+                    adapter = cand_adapter;
+                    output = cand_out;
+                    break;
+                }
+            }
+            if (output) break;
+        }
+    }
+
+    if (!adapter || !output) {
+        hr = factory->EnumAdapters1(display.adapter_index, &adapter);
+        if (FAILED(hr)) {
+            error_out = hr_str("EnumAdapters1 failed", hr);
+            return false;
+        }
+        hr = adapter->EnumOutputs(display.output_index, &output);
+        if (FAILED(hr)) {
+            error_out = hr_str("EnumOutputs failed", hr);
+            return false;
+        }
     }
 
     DXGI_ADAPTER_DESC1 ad{};
     adapter->GetDesc1(&ad);
     adapter_luid_ = ad.AdapterLuid;
-
-    ComPtr<IDXGIOutput> output;
-    hr = adapter->EnumOutputs(display.output_index, &output);
-    if (FAILED(hr)) {
-        error_out = hr_str("EnumOutputs failed", hr);
-        return false;
-    }
 
     ComPtr<IDXGIOutput1> output1;
     hr = output.As(&output1);
@@ -656,24 +719,7 @@ bool DesktopCapture::init(const DisplayInfo &display,
     device_.As(&device5_);
     ctx_.As(&ctx4_);
 
-    ComPtr<IDXGIOutput5> output5;
-    if (SUCCEEDED(output.As(&output5))) {
-        if (capture_hdr_fp16) {
-            static const DXGI_FORMAT hdr_formats[] = {
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-            };
-            hr = output5->DuplicateOutput1(device_.Get(), 0, static_cast<UINT>(std::size(hdr_formats)), hdr_formats, &duplication_);
-        } else {
-            static const DXGI_FORMAT formats[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
-            hr = output5->DuplicateOutput1(device_.Get(), 0, static_cast<UINT>(std::size(formats)), formats, &duplication_);
-        }
-    } else {
-        hr = E_NOINTERFACE;
-    }
-    if (FAILED(hr)) {
-        hr = output1->DuplicateOutput(device_.Get(), &duplication_);
-    }
+    hr = create_duplication_for_output(device_.Get(), output.Get(), output1.Get(), capture_hdr_fp16, duplication_);
     if (FAILED(hr)) {
         error_out = hr_str("DuplicateOutput failed (ensure running on active interactive desktop, not lock screen/UAC)", hr);
         return false;
@@ -1189,6 +1235,7 @@ bool DesktopCapture::reacquire_duplication(const DisplayInfo &display,
                                            std::string &error_out) {
     mode_changed_out = false;
     duplication_.Reset();
+    ensure_thread_per_monitor_dpi();
 
     if (!device_) {
         mode_changed_out = true;
@@ -1264,24 +1311,7 @@ bool DesktopCapture::reacquire_duplication(const DisplayInfo &display,
         return false;
     }
 
-    ComPtr<IDXGIOutput5> output5;
-    if (SUCCEEDED(output.As(&output5))) {
-        if (capture_hdr_fp16) {
-            static const DXGI_FORMAT hdr_formats[] = {
-                DXGI_FORMAT_R16G16B16A16_FLOAT,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-            };
-            hr = output5->DuplicateOutput1(device_.Get(), 0, static_cast<UINT>(std::size(hdr_formats)), hdr_formats, &duplication_);
-        } else {
-            static const DXGI_FORMAT formats[] = { DXGI_FORMAT_B8G8R8A8_UNORM };
-            hr = output5->DuplicateOutput1(device_.Get(), 0, static_cast<UINT>(std::size(formats)), formats, &duplication_);
-        }
-    } else {
-        hr = E_NOINTERFACE;
-    }
-    if (FAILED(hr)) {
-        hr = output1->DuplicateOutput(device_.Get(), &duplication_);
-    }
+    hr = create_duplication_for_output(device_.Get(), output.Get(), output1.Get(), capture_hdr_fp16, duplication_);
     if (FAILED(hr)) {
         error_out = hr_str("DuplicateOutput retry failed", hr);
         return false;
