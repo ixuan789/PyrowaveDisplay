@@ -39,6 +39,9 @@ final class InputDispatcher {
         int getExclusiveMode();
         boolean isLayer1Capable();
         void onToggleLayer1Exclusive();
+        int getVideoWidth();
+        int getVideoHeight();
+        boolean isGpuPath();
     }
 
     private final View targetView;
@@ -82,13 +85,33 @@ final class InputDispatcher {
     }
 
     private float normX(float x) {
-        int w = targetView.getWidth();
-        return w > 0 ? clamp01(x / w) : 0f;
+        int sw = targetView.getWidth();
+        int sh = targetView.getHeight();
+        if (sw <= 0 || sh <= 0) return 0f;
+        int vwSrc = host.getVideoWidth();
+        int vhSrc = host.getVideoHeight();
+        if (!host.isGpuPath() || vwSrc <= 0 || vhSrc <= 0 || (sw == vwSrc && sh == vhSrc)) {
+            return clamp01(x / sw);
+        }
+        float scale = Math.min((float) sw / vwSrc, (float) sh / vhSrc);
+        float vw = (float) Math.floor(vwSrc * scale + 0.5f);
+        float ox = (float) Math.floor((sw - vw) * 0.5f);
+        return vw > 0f ? clamp01((x - ox) / vw) : 0f;
     }
 
     private float normY(float y) {
-        int h = targetView.getHeight();
-        return h > 0 ? clamp01(y / h) : 0f;
+        int sw = targetView.getWidth();
+        int sh = targetView.getHeight();
+        if (sw <= 0 || sh <= 0) return 0f;
+        int vwSrc = host.getVideoWidth();
+        int vhSrc = host.getVideoHeight();
+        if (!host.isGpuPath() || vwSrc <= 0 || vhSrc <= 0 || (sw == vwSrc && sh == vhSrc)) {
+            return clamp01(y / sh);
+        }
+        float scale = Math.min((float) sw / vwSrc, (float) sh / vhSrc);
+        float vh = (float) Math.floor(vhSrc * scale + 0.5f);
+        float oy = (float) Math.floor((sh - vh) * 0.5f);
+        return vh > 0f ? clamp01((y - oy) / vh) : 0f;
     }
 
     private static boolean isStylusTool(int toolType) {

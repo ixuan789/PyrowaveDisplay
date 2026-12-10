@@ -99,7 +99,7 @@ internal static class StreamTroubleshootDialog
             ]);
     }
 
-    private static string ExtractMostRelevantDetail(string stateMessage, string recentSessionLogs)
+    private static string ExtractMostRelevantDetail(string? stateMessage, string? recentSessionLogs)
     {
         if (!string.IsNullOrWhiteSpace(recentSessionLogs))
         {

@@ -16,8 +16,8 @@ namespace PyrowaveDisplay.Services;
 
 internal static partial class DeviceProbeService
 {
-    public const string BundledApkVersionName = "1.4";
-    public const int BundledApkVersionCode = 5;
+    public const string BundledApkVersionName = "1.5";
+    public const int BundledApkVersionCode = 6;
 
     [GeneratedRegex(@"versionCode=(\d+)")]
     private static partial Regex VersionCodeRegex();
@@ -211,6 +211,11 @@ internal static partial class DeviceProbeService
             string prim = d->IsPrimary != 0 ? " [主屏]" : "";
             string hdr = d->HdrActive != 0 ? " HDR" : "";
             col.Info.Displays.Add($"[{d->Index}] {d->Width}×{d->Height} ({d->Left},{d->Top}){prim}{hdr} · {output} · GPU: {adapter}");
+            if (d->Width > 0 && d->Height > 0 && (d->IsPrimary != 0 || col.Info.PrimaryDisplayWidth == 0))
+            {
+                col.Info.PrimaryDisplayWidth = d->Width;
+                col.Info.PrimaryDisplayHeight = d->Height;
+            }
             if (string.IsNullOrEmpty(col.Info.PrimaryGpuName) && !string.IsNullOrEmpty(adapter))
             {
                 col.Info.PrimaryGpuName = adapter;

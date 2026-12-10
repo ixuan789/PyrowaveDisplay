@@ -373,6 +373,7 @@ internal sealed class DeviceViewModel : ObservableObject
             if (_preferredDisplayModeIndex == clamped) return;
             _preferredDisplayModeIndex = clamped;
             OnPropertyChanged();
+            RecalculateEstimate();
             MarkPendingIfStreaming();
         }
     }
@@ -383,6 +384,7 @@ internal sealed class DeviceViewModel : ObservableObject
         OnPropertyChanged(nameof(DisplayModeIndex));
         OnPropertyChanged(nameof(DisplayModeDescription));
         OnPropertyChanged(nameof(VddBackendDescription));
+        RecalculateEstimate();
     }
 
     public int SelectedResolutionIndex
@@ -804,6 +806,25 @@ internal sealed class DeviceViewModel : ObservableObject
         var res = (Model.SelectedResolutionIndex >= 0 && Model.SelectedResolutionIndex < Model.Resolutions.Count)
             ? Model.Resolutions[Model.SelectedResolutionIndex]
             : new ResolutionPreset { Width = Model.NativeWidth, Height = Model.NativeHeight };
+
+        int effW = res.Width;
+        int effH = res.Height;
+        bool mirrorMode = !CanUseVirtualDisplay || DisplayModeIndex == 1;
+        if (mirrorMode && _main.HostEnv.PrimaryDisplayWidth > 0 && _main.HostEnv.PrimaryDisplayHeight > 0)
+        {
+            int srcW = _main.HostEnv.PrimaryDisplayWidth;
+            int srcH = _main.HostEnv.PrimaryDisplayHeight;
+            int boxW = res.Width;
+            int boxH = res.Height;
+            if ((srcW >= srcH && boxW < boxH) || (srcW < srcH && boxW > boxH))
+            {
+                (boxW, boxH) = (boxH, boxW);
+            }
+            double scale = Math.Min(1.0, Math.Min((double)boxW / srcW, (double)boxH / srcH));
+            effW = Math.Max(16, ((int)Math.Round(srcW * scale)) & ~1);
+            effH = Math.Max(16, ((int)Math.Round(srcH * scale)) & ~1);
+        }
+
         int fps = ActiveRefreshHz;
         bool c444 = ChromaIndex == 0;
         bool hdr = EnableHdr;
@@ -811,7 +832,7 @@ internal sealed class DeviceViewModel : ObservableObject
 
         double usbMax = PerformanceModel.EstimateUsbLinkMbps(Model.UsbSpeed);
         return PerformanceModel.Estimate(
-            res.Width, res.Height, fps, c444, hdr,
+            effW, effH, fps, c444, hdr,
             _main.HostMaxEncodeEqMPix, Model.MaxDecodeEqMPix, usbMax,
             inFlight, Model.ManualBitrateMode, Model.BitrateOffsetPercent, Model.ManualBitrateMbps,
             EnableAudio);

@@ -117,6 +117,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             @Override public void onToggleLayer1Exclusive() {
                 applyExclusiveMode(exclusiveMode == 1 ? 0 : 1, true);
             }
+            @Override public int getVideoWidth() { return videoWidth; }
+            @Override public int getVideoHeight() { return videoHeight; }
+            @Override public boolean isGpuPath() { return gpuPath; }
         });
         picture.setOnTouchListener((v, event) -> inputDispatcher.onTouch(event));
         picture.setOnHoverListener((v, event) -> inputDispatcher.onHover(event));

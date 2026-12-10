@@ -216,8 +216,23 @@ void compute_output_size(const SessionOptions &opt,
                          int &out_w,
                          int &out_h) {
     if (opt.width > 0 && opt.height > 0) {
-        out_w = opt.width;
-        out_h = opt.height;
+        if (!opt.use_virtual && !opt.test_pattern && src_w > 0 && src_h > 0) {
+            // Mirror mode: preserve exact source aspect ratio inside (opt.width, opt.height)
+            // without upscaling or encoding black bars; Android Vulkan viewport handles zero-cost letterboxing.
+            int box_w = opt.width;
+            int box_h = opt.height;
+            if ((src_w >= src_h && box_w < box_h) || (src_w < src_h && box_w > box_h)) {
+                std::swap(box_w, box_h);
+            }
+            double scale = std::min(1.0, std::min(
+                static_cast<double>(box_w) / static_cast<double>(src_w),
+                static_cast<double>(box_h) / static_cast<double>(src_h)));
+            out_w = static_cast<int>(std::lround(src_w * scale));
+            out_h = static_cast<int>(std::lround(src_h * scale));
+        } else {
+            out_w = opt.width;
+            out_h = opt.height;
+        }
     } else if (opt.width > 0) {
         out_w = opt.width;
         out_h = static_cast<int>(std::lround(static_cast<double>(src_h) * opt.width / std::max(1, src_w)));

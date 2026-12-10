@@ -192,6 +192,8 @@ public sealed class HostEnvironmentInfo
     public bool CoreDllAvailable { get; set; }
     public string CoreDllStatus { get; set; } = "";
     public string PrimaryGpuName { get; set; } = "";
+    public int PrimaryDisplayWidth { get; set; }
+    public int PrimaryDisplayHeight { get; set; }
     public List<GpuAdapterItem> GpuAdapters { get; set; } = [];
     public List<string> Displays { get; set; } = [];
     public bool SunshinePresent { get; set; }
