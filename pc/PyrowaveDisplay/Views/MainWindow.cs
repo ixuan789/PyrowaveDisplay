@@ -59,6 +59,7 @@ internal sealed class MainWindow : Window
     private double _currentDpiScale;
     private bool _suppressNavSelection;
     private bool _suppressBannerEvents;
+    private bool _isSettingsPageOpen;
     private bool _isClosed;
 
     private Action? _detachPageBindings;
@@ -220,6 +221,11 @@ internal sealed class MainWindow : Window
 
         _nav.ItemInvoked += (_, e) =>
         {
+            if (e.IsSettingsInvoked)
+            {
+                if (!_isSettingsPageOpen) ShowSettingsPage();
+                return;
+            }
             if (e.InvokedItemContainer is NavigationViewItem { Tag: "__refresh__" })
             {
                 if (_vm.RefreshCommand.CanExecute(null))
@@ -558,6 +564,7 @@ internal sealed class MainWindow : Window
         _detachPageBindings?.Invoke();
         _detachPageBindings = null;
         _displayedDevice = null;
+        _isSettingsPageOpen = false;
         _perfMonitor = null;
     }
 
@@ -619,6 +626,7 @@ internal sealed class MainWindow : Window
     private void RebuildDeviceSidebar()
     {
         if (_isClosed) return;
+        bool stayOnSettings = _isSettingsPageOpen || ReferenceEquals(_nav.SelectedItem, _nav.SettingsItem);
         _suppressNavSelection = true;
         _nav.MenuItems.Clear();
         ClearSidebarSubscriptions();
@@ -664,15 +672,27 @@ internal sealed class MainWindow : Window
         AddGroup("已就绪", _vm.ConnectedDevices, offlineStyle: false);
         AddGroup("已保存", _vm.SavedDevices, offlineStyle: true);
 
-        _suppressNavSelection = false;
+        if (stayOnSettings)
+        {
+            _nav.SelectedItem = _nav.SettingsItem;
+            _suppressNavSelection = false;
+            if (!_isSettingsPageOpen)
+            {
+                ShowSettingsPage();
+            }
+            return;
+        }
 
         if (itemToSelect is not null && _vm.SelectedDevice is not null)
         {
             _nav.SelectedItem = itemToSelect;
+            _suppressNavSelection = false;
             ShowDevicePage(_vm.SelectedDevice);
         }
         else
         {
+            _nav.SelectedItem = null;
+            _suppressNavSelection = false;
             ShowEmptyPage();
         }
     }
@@ -1222,6 +1242,7 @@ internal sealed class MainWindow : Window
     private void ShowSettingsPage()
     {
         DetachCurrentPage();
+        _isSettingsPageOpen = true;
         var settings = _vm.Settings;
         var root = CreatePageRoot("设置", out var page);
 
