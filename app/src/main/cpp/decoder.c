@@ -30,7 +30,7 @@ typedef VkQueueGlobalPriorityKHR VkQueueGlobalPriority;
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "UsbDisplay", __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "UsbDisplay", __VA_ARGS__)
 
-static _Atomic int g_default_gamut = 0;
+static _Atomic int g_default_gamut = 1;
 static _Atomic int g_default_gamma = 0;
 static _Atomic int g_default_hdr_max_nits = 800;
 

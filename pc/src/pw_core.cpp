@@ -136,8 +136,8 @@ struct SessionOptions {
     int width = 0;
     int height = 0;
     bool native_res = false;
-    bool chroma444 = true;
-    int hdr_mode = 0;
+    bool chroma444 = false;
+    int hdr_mode = -1;
     int fps = 60;
     double bitrate_mbps = 0.0;
     int frame_kb = 0;
@@ -163,7 +163,7 @@ struct SessionOptions {
     uint16_t hdr_max_nits = 1000;
     uint8_t orientation = 0;
     uint8_t input_mask = 0x1F;
-    uint8_t color_gamut = 0;
+    uint8_t color_gamut = 1;
     uint8_t gamma_mode = 0;
 };
 

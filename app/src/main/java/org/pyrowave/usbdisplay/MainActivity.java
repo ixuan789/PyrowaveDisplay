@@ -66,7 +66,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean streamIsHdr;
     private boolean appliedWindowHdr;
     private int appliedWindowGamut;
-    private int requestedGamut;
+    private int requestedGamut = 1;
 
     private boolean vulkanProbed;
     private String vulkanInfo = "Vulkan: 探测中...";

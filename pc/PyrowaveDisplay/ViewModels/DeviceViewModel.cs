@@ -47,7 +47,7 @@ internal sealed class DeviceViewModel : ObservableObject
     private string _perfMonitorSummary = "连接后查看本机编码、USB 链路、设备解码延迟与实时码率曲线";
 
     private int _preferredDisplayModeIndex;
-    private int _chromaIndex;
+    private int _chromaIndex = 1; // 0 = 4:4:4 Full, 1 = 4:2:0 Full (default)
     private int _vddBackendIndex;
     private int _inFlightIndex = 1;
     private string _editableDisplayName;
@@ -424,7 +424,7 @@ internal sealed class DeviceViewModel : ObservableObject
 
     public bool EnableHdr
     {
-        get => Model.SupportsHdr && (Model.EnableHdr ?? true);
+        get => Model.SupportsHdr && (Model.EnableHdr ?? false);
         set
         {
             bool effective = Model.SupportsHdr && value;

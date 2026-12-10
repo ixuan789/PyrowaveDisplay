@@ -15,10 +15,10 @@ internal sealed class StreamLaunchOptions
     public int Width { get; init; }
     public int Height { get; init; }
     public int Fps { get; init; }
-    public bool Chroma444 { get; init; } = true;
+    public bool Chroma444 { get; init; } = false;
     public double BitrateMbps { get; init; } = 150.0;
     public bool Hdr10 { get; init; }
-    public int ColorGamutMode { get; init; }
+    public int ColorGamutMode { get; init; } = 1;
     public int GammaMode { get; init; }
     public bool MirrorMode { get; init; }
     public PwVddBackend VddBackend { get; init; } = PwVddBackend.Auto;

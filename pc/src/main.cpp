@@ -122,7 +122,9 @@ int main(int argc, char **argv) {
     PwSessionConfig cfg{};
     cfg.struct_size = sizeof(PwSessionConfig);
     cfg.fps = 60;
-    cfg.chroma444 = 1;
+    cfg.chroma444 = 0;
+    cfg.hdr_mode = -1;
+    cfg.color_gamut = 1;
     cfg.use_adb = 1;
     cfg.launch_app = 1;
     cfg.draw_cursor = 1;

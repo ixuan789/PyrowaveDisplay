@@ -623,7 +623,7 @@ internal static class NewDeviceWizardDialog
 
                 var est = PerformanceModel.Estimate(
                     dev.NativeWidth, dev.NativeHeight, dev.CurrentRefreshHz,
-                    chroma444: true, hdr10: dev.SupportsHdr,
+                    chroma444: false, hdr10: false,
                     hostMax, clientMax, usbMax, inFlight: 2);
 
                 var pillColor = est.Feasibility switch
@@ -642,7 +642,7 @@ internal static class NewDeviceWizardDialog
                 var summaryTop = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
                 summaryTop.Children.Add(new TextBlock
                 {
-                    Text = $"{dev.NativeWidth} × {dev.NativeHeight} · {dev.CurrentRefreshHz} Hz · 4:4:4 · {(dev.SupportsHdr ? "HDR10" : "SDR")}",
+                    Text = $"{dev.NativeWidth} × {dev.NativeHeight} · {dev.CurrentRefreshHz} Hz · 4:2:0 · SDR 广色域",
                     FontSize = 15,
                     FontWeight = FontWeights.SemiBold
                 });
