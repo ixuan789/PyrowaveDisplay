@@ -118,11 +118,11 @@ internal sealed class SettingsViewModel : ObservableObject
         }
     }
 
-    public string HostEncodeButtonText => _registry.HostMaxEncodeEqMPix > 0 ? "重新检测" : "开始检测";
+    public string HostEncodeButtonText => _registry.HostMaxEncodeEqMPix > 0 ? "查看 / 重测" : "开始测试";
 
     public string HostEncodeSummary => _registry.HostMaxEncodeEqMPix > 0
         ? $"{_registry.HostGpuName} · {_registry.HostMaxEncodeEqMPix:0} EQ-MPix/s（{PerformanceModel.FormatTheoreticalFps(_registry.HostMaxEncodeEqMPix)}）"
-        : "自适应测试本机显卡 PyroWave 编码跑分（500 EQ 起步，误差 ≤ 100 EQ）";
+        : "评估本机显卡编码性能与各分辨率理论帧数";
 
     public string DiagnosticsTopology
     {

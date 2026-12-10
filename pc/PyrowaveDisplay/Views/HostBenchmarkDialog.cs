@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -9,14 +8,16 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using PyrowaveDisplay.Models;
 using PyrowaveDisplay.Native;
+using Windows.UI;
 
 namespace PyrowaveDisplay.Views;
 
 /// <summary>
-/// Host GPU maximum PyroWave encode benchmark dialog (up to 8K 240 Hz),
-/// invoking pyrowave_core.dll pw_bench_encode directly with instant volatile cancel support.
+/// Host GPU PyroWave encode benchmark dialog with a clean result page
+/// showing overall score and theoretical FPS across 1080p/1440p/4K/8K in 4:2:0 and 4:4:4.
 /// </summary>
 internal static class HostBenchmarkDialog
 {
@@ -106,6 +107,213 @@ internal static class HostBenchmarkDialog
         }
     }
 
+    private static UIElement BuildResultPage(string gpuName, double eqMPix)
+    {
+        var page = new StackPanel { Spacing = 12 };
+
+        // ---- Top: Score Summary Card ----
+        var scoreRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Bottom
+        };
+        scoreRow.Children.Add(new TextBlock
+        {
+            Text = $"{eqMPix:0}",
+            FontSize = 30,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(AppTheme.AccentBlue)
+        });
+        scoreRow.Children.Add(new TextBlock
+        {
+            Text = "EQ-MPix/s",
+            FontSize = 13,
+            Opacity = 0.68,
+            Margin = new Thickness(0, 0, 0, 5),
+            VerticalAlignment = VerticalAlignment.Bottom
+        });
+
+        var topGrid = new Grid
+        {
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = GridLength.Auto }
+            }
+        };
+        var leftSummary = new StackPanel { Spacing = 2 };
+        leftSummary.Children.Add(new TextBlock
+        {
+            Text = "跑分详情",
+            FontSize = 12,
+            Opacity = 0.62
+        });
+        leftSummary.Children.Add(scoreRow);
+        leftSummary.Children.Add(new TextBlock
+        {
+            Text = gpuName,
+            FontSize = 13,
+            Opacity = 0.85,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        Grid.SetColumn(leftSummary, 0);
+        topGrid.Children.Add(leftSummary);
+
+        var scoreCard = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(16, 14, 16, 14),
+            Child = topGrid
+        };
+        AppTheme.ApplyCardSurface(scoreCard);
+        page.Children.Add(scoreCard);
+
+        // ---- Bottom: Theoretical FPS Table (4:2:0 & 4:4:4) ----
+        var tableStack = new StackPanel { Spacing = 0 };
+
+        var headerRow = new Grid
+        {
+            Padding = new Thickness(14, 10, 14, 8),
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = new GridLength(104) },
+                new ColumnDefinition { Width = new GridLength(104) }
+            }
+        };
+        var hRes = new TextBlock { Text = "分辨率", FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.65 };
+        var h420 = new TextBlock { Text = "4:2:0 理论帧率", FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.65, HorizontalAlignment = HorizontalAlignment.Right };
+        var h444 = new TextBlock { Text = "4:4:4 理论帧率", FontSize = 12, FontWeight = FontWeights.SemiBold, Opacity = 0.65, HorizontalAlignment = HorizontalAlignment.Right };
+        Grid.SetColumn(hRes, 0);
+        Grid.SetColumn(h420, 1);
+        Grid.SetColumn(h444, 2);
+        headerRow.Children.Add(hRes);
+        headerRow.Children.Add(h420);
+        headerRow.Children.Add(h444);
+        tableStack.Children.Add(headerRow);
+
+        var resolutions = new (string Label, string Dims, int W, int H)[]
+        {
+            ("1080p", "1920 × 1080", 1920, 1080),
+            ("1440p", "2560 × 1440", 2560, 1440),
+            ("4K",    "3840 × 2160", 3840, 2160),
+            ("8K",    "7680 × 4320", 7680, 4320)
+        };
+
+        var dividerBrush = new SolidColorBrush(Color.FromArgb(26, 128, 128, 128));
+        foreach (var r in resolutions)
+        {
+            tableStack.Children.Add(new Border { Height = 1, Background = dividerBrush });
+
+            int fps420 = PerformanceModel.EstimateTheoreticalFps(eqMPix, r.W, r.H, chroma444: false);
+            int fps444 = PerformanceModel.EstimateTheoreticalFps(eqMPix, r.W, r.H, chroma444: true);
+
+            var row = new Grid
+            {
+                Padding = new Thickness(14, 10, 14, 10),
+                ColumnDefinitions =
+                {
+                    new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                    new ColumnDefinition { Width = new GridLength(104) },
+                    new ColumnDefinition { Width = new GridLength(104) }
+                }
+            };
+
+            var namePanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            namePanel.Children.Add(new TextBlock { Text = r.Label, FontSize = 14, FontWeight = FontWeights.SemiBold });
+            namePanel.Children.Add(new TextBlock { Text = r.Dims, FontSize = 12, Opacity = 0.55, VerticalAlignment = VerticalAlignment.Center });
+
+            var val420 = new TextBlock
+            {
+                Text = $"{fps420} fps",
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var val444 = new TextBlock
+            {
+                Text = $"{fps444} fps",
+                FontSize = 14,
+                Opacity = 0.85,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            Grid.SetColumn(namePanel, 0);
+            Grid.SetColumn(val420, 1);
+            Grid.SetColumn(val444, 2);
+            row.Children.Add(namePanel);
+            row.Children.Add(val420);
+            row.Children.Add(val444);
+            tableStack.Children.Add(row);
+        }
+
+        var tableCard = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Child = tableStack
+        };
+        AppTheme.ApplyCardSurface(tableCard);
+        page.Children.Add(tableCard);
+
+        return page;
+    }
+
+    private static UIElement BuildMessageCard(string title, string subtitle, bool isBusy = false)
+    {
+        var inner = new StackPanel
+        {
+            Spacing = 10,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Padding = new Thickness(16, 26, 16, 26)
+        };
+        if (isBusy)
+        {
+            inner.Children.Add(new ProgressRing
+            {
+                IsActive = true,
+                Width = 32,
+                Height = 32,
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+        }
+        inner.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 16,
+            FontWeight = FontWeights.SemiBold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center
+        });
+        inner.Children.Add(new TextBlock
+        {
+            Text = subtitle,
+            FontSize = 12,
+            Opacity = 0.68,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap
+        });
+
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Child = inner
+        };
+        AppTheme.ApplyCardSurface(card);
+        return card;
+    }
+
     public static async Task<bool> ShowAsync(
         XamlRoot xamlRoot,
         DeviceRegistryFile registry,
@@ -114,8 +322,13 @@ internal static class HostBenchmarkDialog
         GpuAdapterItem? preferredGpu = null)
     {
         var dispatcher = DispatcherQueue.GetForCurrentThread();
-        GpuAdapterItem? selectedGpu = preferredGpu ?? hostEnv.GpuAdapters.Find(g => g.HasPrimaryDisplay) ?? (hostEnv.GpuAdapters.Count > 0 ? hostEnv.GpuAdapters[0] : null);
-        string gpuName = selectedGpu?.Name ?? (!string.IsNullOrWhiteSpace(hostEnv.PrimaryGpuName) ? hostEnv.PrimaryGpuName : "本机显卡");
+        GpuAdapterItem? selectedGpu = preferredGpu
+            ?? hostEnv.GpuAdapters.Find(g => g.HasPrimaryDisplay)
+            ?? (hostEnv.GpuAdapters.Count > 0 ? hostEnv.GpuAdapters[0] : null);
+        string gpuName = selectedGpu?.Name
+            ?? (!string.IsNullOrWhiteSpace(hostEnv.PrimaryGpuName) ? hostEnv.PrimaryGpuName : "本机显卡");
+        string resultGpuName = !string.IsNullOrWhiteSpace(registry.HostGpuName) ? registry.HostGpuName : gpuName;
+
         bool running = false;
         double measuredEqMPix = registry.HostMaxEncodeEqMPix;
         BenchState? activeState = null;
@@ -131,7 +344,7 @@ internal static class HostBenchmarkDialog
         var gpuStack = new StackPanel { Spacing = 2 };
         var gpuTitleText = new TextBlock { Text = gpuName, FontSize = 15, FontWeight = FontWeights.SemiBold };
         gpuStack.Children.Add(gpuTitleText);
-        gpuStack.Children.Add(new TextBlock { Text = "Vulkan PyroWave 自适应跑分（500 EQ 起步倍增 + 二分收敛，精度 ≤ 100 EQ）", FontSize = 12, Opacity = 0.65 });
+        gpuStack.Children.Add(new TextBlock { Text = "评估本机显卡编码上限与理论帧率", FontSize = 12, Opacity = 0.65 });
         Grid.SetColumn(gpuStack, 0);
 
         ComboBox? gpuPicker = null;
@@ -165,77 +378,37 @@ internal static class HostBenchmarkDialog
             };
         }
 
-        var startBtn = new Button { Content = measuredEqMPix > 0 ? "重新检测" : "开始检测", Width = 110 };
+        var startBtn = new Button { Content = measuredEqMPix > 0 ? "重新测试" : "开始测试", Width = 104 };
         AppTheme.ApplyAccentButton(startBtn);
         Grid.SetColumn(startBtn, 1);
         headerGrid.Children.Add(gpuStack);
         headerGrid.Children.Add(startBtn);
 
-        var rowsStack = new StackPanel { Spacing = 4 };
-        var rowsScroll = new ScrollViewer
+        var contentHost = new Grid();
+        void ShowView(UIElement view)
         {
-            MaxHeight = 280,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollMode = ScrollMode.Disabled,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Content = rowsStack
-        };
-        void ShowIdlePreview()
-        {
-            rowsStack.Children.Clear();
-            var preview = new BenchmarkRowUI(
-                "500 EQ-MPix/s · 起始探测",
-                "通过则倍增压力，超时后二分回退收敛，误差控制在 100 EQ 内");
-            rowsStack.Children.Add(preview.Root);
-        }
-        ShowIdlePreview();
-
-        static string FormatPhaseLabel(string id)
-        {
-            if (id.StartsWith("start", StringComparison.OrdinalIgnoreCase)) return "起始探测";
-            if (id.StartsWith("up", StringComparison.OrdinalIgnoreCase)) return "倍增探测";
-            if (id.StartsWith("down", StringComparison.OrdinalIgnoreCase)) return "回退探测";
-            if (id.StartsWith("bisect", StringComparison.OrdinalIgnoreCase)) return "二分收敛";
-            return "编码探测";
+            contentHost.Children.Clear();
+            contentHost.Children.Add(view);
         }
 
-        var resultTitle = new TextBlock
+        if (measuredEqMPix > 0)
         {
-            Text = measuredEqMPix > 0 ? $"{measuredEqMPix:0} EQ-MPix/s" : "尚未检测",
-            FontSize = 20,
-            FontWeight = FontWeights.SemiBold
-        };
-        var resultSub = new TextBlock
+            ShowView(BuildResultPage(resultGpuName, measuredEqMPix));
+        }
+        else
         {
-            Text = measuredEqMPix > 0
-                ? $"理论帧数（4:2:0）：{PerformanceModel.FormatTheoreticalFps(measuredEqMPix)}"
-                : "点击右上角「开始检测」开始显卡自适应跑分",
-            FontSize = 12,
-            Opacity = 0.68,
-            TextWrapping = TextWrapping.Wrap
-        };
-        var resultStack = new StackPanel { Spacing = 2 };
-        resultStack.Children.Add(resultTitle);
-        resultStack.Children.Add(resultSub);
-        var resultCard = new Border
-        {
-            CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(14, 12, 14, 12),
-            Child = resultStack
-        };
-        AppTheme.ApplyCardSurface(resultCard);
+            ShowView(BuildMessageCard("尚未测试", "点击右上角「开始测试」评估显卡编码性能"));
+        }
 
-        var body = new StackPanel { Spacing = 12, Width = 480 };
+        var body = new StackPanel { Spacing = 12, Width = 460 };
         body.Children.Add(headerGrid);
         if (gpuPicker is not null) body.Children.Add(gpuPicker);
-        body.Children.Add(rowsScroll);
-        body.Children.Add(resultCard);
+        body.Children.Add(contentHost);
 
         var dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
-            Title = "本机编码性能检测",
+            Title = "本机编码性能",
             Content = body,
             PrimaryButtonText = "保存结果",
             CloseButtonText = "关闭",
@@ -256,9 +429,9 @@ internal static class HostBenchmarkDialog
             if (!PyrowaveCoreNative.TryCheckDllLoaded(out var dllErr))
             {
                 string dllPath = Path.Combine(AppContext.BaseDirectory, PyrowaveCoreNative.DllName);
-                resultTitle.Text = File.Exists(dllPath) ? "核心库加载失败" : "未找到核心库";
-                resultSub.Text = dllErr;
-                log($"[本机编码检测] {resultTitle.Text}: {dllErr}");
+                string title = File.Exists(dllPath) ? "核心库加载失败" : "未找到核心库";
+                ShowView(BuildMessageCard(title, dllErr));
+                log($"[本机编码跑分] {title}: {dllErr}");
                 return;
             }
 
@@ -266,12 +439,39 @@ internal static class HostBenchmarkDialog
             startBtn.IsEnabled = false;
             if (gpuPicker is not null) gpuPicker.IsEnabled = false;
             dialog.IsPrimaryButtonEnabled = false;
-            rowsStack.Children.Clear();
-            var pendingRow = new BenchmarkRowUI("正在探测下一档压力...", "Vulkan 实时编码采样中");
-            pendingRow.SetRunning();
-            rowsStack.Children.Add(pendingRow.Root);
-            resultTitle.Text = "正在运行自适应跑分...";
-            resultSub.Text = $"测试显卡：{gpuName} · 500 EQ 起步倍增 + 二分收敛（精度 ≤ 100 EQ）";
+
+            var testingStatusSub = new TextBlock
+            {
+                Text = "正在测试，通常需要数秒...",
+                FontSize = 12,
+                Opacity = 0.68,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                TextAlignment = TextAlignment.Center
+            };
+            var testingInner = new StackPanel
+            {
+                Spacing = 10,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Padding = new Thickness(16, 28, 16, 28)
+            };
+            testingInner.Children.Add(new ProgressRing { IsActive = true, Width = 32, Height = 32, HorizontalAlignment = HorizontalAlignment.Center });
+            testingInner.Children.Add(new TextBlock
+            {
+                Text = "正在评估显卡编码性能",
+                FontSize = 16,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center
+            });
+            testingInner.Children.Add(testingStatusSub);
+            var testingCard = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                BorderThickness = new Thickness(1),
+                Child = testingInner
+            };
+            AppTheme.ApplyCardSurface(testingCard);
+            ShowView(testingCard);
+
             log($"[本机编码跑分] 开始测试显卡: {gpuName}{(selectedGpu is not null ? $" (LUID {selectedGpu.LuidHigh:X8}:{selectedGpu.LuidLow:X8})" : "")}");
 
             double bestEq = 0;
@@ -280,37 +480,22 @@ internal static class HostBenchmarkDialog
             state = new BenchState(dispatcher, snap =>
             {
                 if (Volatile.Read(ref state!.CancelFlag) != 0) return;
-
                 stepCount++;
-                string phase = FormatPhaseLabel(snap.Id);
-                var rowUi = new BenchmarkRowUI(
-                    $"#{stepCount} · {snap.EqMpix:0} EQ-MPix/s（{phase}）",
-                    $"{snap.Width}×{snap.Height} @ {snap.Fps} Hz {(snap.Chroma444 ? "4:4:4" : "4:2:0")} · 帧预算 {snap.BudgetMs:0.0} ms");
-
-                string summary = snap.AvgMs > 0
-                    ? $"{(snap.Passed ? "通过" : "超时")} · {snap.AvgMs:0.0} / {snap.BudgetMs:0.0} ms"
-                    : (snap.Passed ? "通过" : "超出显卡限制");
-                rowUi.SetDone(snap.Passed, summary);
-
-                int insertIdx = Math.Max(0, rowsStack.Children.Count - 1);
-                rowsStack.Children.Insert(insertIdx, rowUi.Root);
-                rowsScroll.UpdateLayout();
-                rowsScroll.ChangeView(null, rowsScroll.ScrollableHeight, null, disableAnimation: true);
-
                 if (snap.Passed && snap.EqMpix > bestEq)
                 {
                     bestEq = snap.EqMpix;
-                    resultTitle.Text = $"当前通过 {bestEq:0} EQ-MPix/s";
-                    resultSub.Text = $"测试显卡：{gpuName} · 正在继续收敛显卡极限...";
+                    testingStatusSub.Text = $"已测得 {bestEq:0} EQ-MPix/s，正在精确测量上限...";
                 }
-                log($"[本机编码跑分] #{stepCount} {phase}: {snap.EqMpix:0} EQ ({snap.Width}x{snap.Height}@{snap.Fps}Hz) -> {summary}");
+                string summary = snap.AvgMs > 0
+                    ? $"{(snap.Passed ? "PASS" : "FAIL")} {snap.AvgMs:0.0}/{snap.BudgetMs:0.0}ms"
+                    : (snap.Passed ? "PASS" : "FAIL");
+                log($"[本机编码跑分] #{stepCount} ({snap.Id}): {snap.EqMpix:0} EQ ({snap.Width}x{snap.Height}@{snap.Fps}Hz) -> {summary}");
             });
             activeState = state;
 
             var gpuSnapshot = selectedGpu;
+            var testedGpuName = gpuName;
             var (rc, doneEq, errDetail) = await Task.Run(() => RunEncodeBenchNative(state, gpuSnapshot));
-
-            rowsStack.Children.Remove(pendingRow.Root);
 
             if (Volatile.Read(ref state.CancelFlag) != 0)
             {
@@ -322,21 +507,21 @@ internal static class HostBenchmarkDialog
             if (finalEq > 0)
             {
                 measuredEqMPix = Math.Round(finalEq);
-                resultTitle.Text = $"{measuredEqMPix:0} EQ-MPix/s";
-                resultSub.Text = $"理论帧数（4:2:0）：{PerformanceModel.FormatTheoreticalFps(measuredEqMPix)}";
+                resultGpuName = testedGpuName;
+                ShowView(BuildResultPage(resultGpuName, measuredEqMPix));
                 dialog.IsPrimaryButtonEnabled = true;
-                log($"[本机编码跑分] 完成：{gpuName} 最终得分 {measuredEqMPix:0} EQ-MPix/s（{PerformanceModel.FormatTheoreticalFps(measuredEqMPix)}，共 {stepCount} 轮）");
+                log($"[本机编码跑分] 完成：{resultGpuName} 得分 {measuredEqMPix:0} EQ-MPix/s（4:2:0 {PerformanceModel.FormatTheoreticalFps(measuredEqMPix, false)} | 4:4:4 {PerformanceModel.FormatTheoreticalFps(measuredEqMPix, true)}）");
             }
             else
             {
-                resultTitle.Text = "检测未完成";
-                resultSub.Text = !string.IsNullOrEmpty(errDetail)
+                string detail = !string.IsNullOrEmpty(errDetail)
                     ? errDetail
-                    : (rc == (int)PwErrorCode.Cancelled ? "检测已取消" : $"未能获取到有效编码基准数据 (code {rc})");
+                    : (rc == (int)PwErrorCode.Cancelled ? "测试已取消" : $"未能获取有效性能结果 (code {rc})");
+                ShowView(BuildMessageCard("测试未完成", detail));
             }
 
             running = false;
-            startBtn.Content = "重新检测";
+            startBtn.Content = "重新测试";
             startBtn.IsEnabled = true;
             if (gpuPicker is not null) gpuPicker.IsEnabled = true;
         };
@@ -346,10 +531,10 @@ internal static class HostBenchmarkDialog
 
         if (result == ContentDialogResult.Primary && measuredEqMPix > 0)
         {
-            registry.HostGpuName = gpuName;
+            registry.HostGpuName = resultGpuName;
             registry.HostMaxEncodeEqMPix = measuredEqMPix;
             ProfileHelper.SaveRegistry(registry);
-            log($"已保存本机编码性能上限：{gpuName} ({measuredEqMPix:0} EQ-MPix/s)");
+            log($"已保存本机编码性能：{resultGpuName} ({measuredEqMPix:0} EQ-MPix/s)");
             return true;
         }
         return false;

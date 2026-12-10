@@ -151,13 +151,21 @@ public static class PerformanceModel
         return "约 1080p 60 Hz";
     }
 
-    public static string FormatTheoreticalFps(double eqMPix)
+    public static int EstimateTheoreticalFps(double eqMPix, int width, int height, bool chroma444)
+    {
+        if (eqMPix <= 0 || width <= 0 || height <= 0) return 0;
+        double mpixPerFrame = (width * (double)height) / 1_000_000.0;
+        double chromaMul = chroma444 ? 1.35 : 1.0;
+        return (int)Math.Round(eqMPix / (mpixPerFrame * chromaMul));
+    }
+
+    public static string FormatTheoreticalFps(double eqMPix, bool chroma444 = false)
     {
         if (eqMPix <= 0) return "";
-        int fps1080 = (int)Math.Round(eqMPix / (1920.0 * 1080.0 / 1_000_000.0));
-        int fps1440 = (int)Math.Round(eqMPix / (2560.0 * 1440.0 / 1_000_000.0));
-        int fps4k = (int)Math.Round(eqMPix / (3840.0 * 2160.0 / 1_000_000.0));
-        int fps8k = (int)Math.Round(eqMPix / (7680.0 * 4320.0 / 1_000_000.0));
+        int fps1080 = EstimateTheoreticalFps(eqMPix, 1920, 1080, chroma444);
+        int fps1440 = EstimateTheoreticalFps(eqMPix, 2560, 1440, chroma444);
+        int fps4k = EstimateTheoreticalFps(eqMPix, 3840, 2160, chroma444);
+        int fps8k = EstimateTheoreticalFps(eqMPix, 7680, 4320, chroma444);
         return $"1080p {fps1080} fps · 1440p {fps1440} fps · 4K {fps4k} fps · 8K {fps8k} fps";
     }
 }
