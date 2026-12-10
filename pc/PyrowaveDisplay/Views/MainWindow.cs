@@ -544,7 +544,7 @@ internal sealed class MainWindow : Window
         {
             if (!_isClosed && _rootGrid.XamlRoot is not null)
             {
-                bool saved = await NewDeviceWizardDialog.ShowAsync(_rootGrid.XamlRoot, dev.Model, _vm.Registry, _vm.Settings.AppendLog);
+                bool saved = await NewDeviceWizardDialog.ShowAsync(_rootGrid.XamlRoot, dev.Model, _vm.Registry, _vm.Settings.AppendLog, _vm.Settings.SelectedGpuAdapter);
                 _vm.OnWizardCompleted(dev, saved);
             }
             return MissingApkPromptChoice.OpenWizard;
@@ -1225,9 +1225,28 @@ internal sealed class MainWindow : Window
         var settings = _vm.Settings;
         var root = CreatePageRoot("设置", out var page);
 
+        bool suppressGpu = false;
+        var gpuCombo = AppTheme.CreateComboBox(settings.GpuDeviceItems.ToArray());
+        gpuCombo.SelectedIndex = Math.Clamp(settings.SelectedGpuIndex, 0, Math.Max(0, gpuCombo.Items.Count - 1));
+        gpuCombo.SelectionChanged += (_, _) =>
+        {
+            if (suppressGpu) return;
+            settings.SelectedGpuIndex = gpuCombo.SelectedIndex;
+        };
+        page.Children.Add(AppTheme.CreateSettingsCard(
+            Symbol.Video,
+            "渲染与编码显卡",
+            "多显卡设备可手动指定用于虚拟副屏渲染与 PyroWave 编码的 GPU",
+            gpuCombo));
+
+        bool suppressAudio = false;
         var audioDeviceCombo = AppTheme.CreateComboBox(settings.AudioDeviceItems.ToArray());
         audioDeviceCombo.SelectedIndex = Math.Clamp(settings.SelectedAudioIndex, 0, Math.Max(0, audioDeviceCombo.Items.Count - 1));
-        audioDeviceCombo.SelectionChanged += (_, _) => settings.SelectedAudioIndex = audioDeviceCombo.SelectedIndex;
+        audioDeviceCombo.SelectionChanged += (_, _) =>
+        {
+            if (suppressAudio) return;
+            settings.SelectedAudioIndex = audioDeviceCombo.SelectedIndex;
+        };
         page.Children.Add(AppTheme.CreateSettingsCard(Symbol.Audio, "音频采集源", "选择要同步到副屏的 Windows 播放设备", audioDeviceCombo));
 
         var themeCombo = AppTheme.CreateComboBox(settings.ThemeItems.ToArray());
@@ -1272,7 +1291,7 @@ internal sealed class MainWindow : Window
         hostBenchBtn.Click += async (_, _) =>
         {
             if (_rootGrid.XamlRoot is null) return;
-            bool saved = await HostBenchmarkDialog.ShowAsync(_rootGrid.XamlRoot, _vm.Registry, _vm.HostEnv, settings.AppendLog);
+            bool saved = await HostBenchmarkDialog.ShowAsync(_rootGrid.XamlRoot, _vm.Registry, _vm.HostEnv, settings.AppendLog, settings.SelectedGpuAdapter);
             _vm.OnHostBenchmarkCompleted(saved);
         };
         page.Children.Add(AppTheme.CreateSettingsCard(
@@ -1287,7 +1306,8 @@ internal sealed class MainWindow : Window
             FontFamily = new FontFamily("Consolas"),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
-            Opacity = 0.8,
+            IsTextSelectionEnabled = true,
+            Opacity = 0.85,
             Text = settings.DiagnosticsTopology
         };
 
@@ -1297,24 +1317,54 @@ internal sealed class MainWindow : Window
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
             IsTextSelectionEnabled = true,
-            Opacity = 0.8,
+            Opacity = 0.85,
             Text = settings.DiagnosticsLogs
+        };
+
+        var copyLogBtn = new Button { Content = "复制诊断与调试日志", HorizontalAlignment = HorizontalAlignment.Left };
+        copyLogBtn.Click += (_, _) =>
+        {
+            try
+            {
+                var dp = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                dp.SetText(settings.DiagnosticsTopology + "\n\n--- DEBUG LOGS ---\n" + settings.DiagnosticsLogs);
+                Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dp);
+                copyLogBtn.Content = "已复制到剪贴板";
+            }
+            catch { }
         };
 
         var diagStack = new StackPanel { Spacing = 8 };
         diagStack.Children.Add(diagText);
-        diagStack.Children.Add(new ScrollViewer { MaxHeight = 150, Content = logText });
+        diagStack.Children.Add(copyLogBtn);
+        diagStack.Children.Add(new ScrollViewer { MaxHeight = 280, Content = logText });
 
         page.Children.Add(AppTheme.CreateSettingsExpander(
             Symbol.Repair,
             "诊断与日志",
-            "查看本机显示拓扑、驱动状态与运行日志",
+            "查看本机显卡、显示拓扑、驱动状态与详细调试日志",
             diagStack));
 
         PropertyChangedEventHandler settingsHandler = (_, e) =>
         {
             switch (e.PropertyName)
             {
+                case nameof(SettingsViewModel.GpuDeviceItems):
+                case nameof(SettingsViewModel.SelectedGpuIndex):
+                    suppressGpu = true;
+                    gpuCombo.Items.Clear();
+                    foreach (var gItem in settings.GpuDeviceItems) gpuCombo.Items.Add(gItem);
+                    gpuCombo.SelectedIndex = Math.Clamp(settings.SelectedGpuIndex, 0, Math.Max(0, gpuCombo.Items.Count - 1));
+                    suppressGpu = false;
+                    break;
+                case nameof(SettingsViewModel.AudioDeviceItems):
+                case nameof(SettingsViewModel.SelectedAudioIndex):
+                    suppressAudio = true;
+                    audioDeviceCombo.Items.Clear();
+                    foreach (var aItem in settings.AudioDeviceItems) audioDeviceCombo.Items.Add(aItem);
+                    audioDeviceCombo.SelectedIndex = Math.Clamp(settings.SelectedAudioIndex, 0, Math.Max(0, audioDeviceCombo.Items.Count - 1));
+                    suppressAudio = false;
+                    break;
                 case nameof(SettingsViewModel.AutoStartElevated):
                     suppressAutoStart = true;
                     autoStartToggle.IsOn = settings.AutoStartElevated;

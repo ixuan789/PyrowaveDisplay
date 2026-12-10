@@ -235,6 +235,36 @@ internal static partial class DeviceProbeService
         catch { }
     }
 
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnGpuAdapterEnumerated(PyrowaveCoreNative.PwGpuAdapterInfo* g, nint userData)
+    {
+        if (g is null || userData == 0) return;
+        try
+        {
+            if (GCHandle.FromIntPtr(userData).Target is not HostProbeCollector col) return;
+            string name = PyrowaveCoreNative.ReadFixedUtf8(g->NameUtf8, 128);
+            if (string.IsNullOrEmpty(name)) name = $"GPU #{g->Index}";
+            var item = new GpuAdapterItem
+            {
+                Index = g->Index,
+                Name = name,
+                LuidLow = g->LuidLow,
+                LuidHigh = g->LuidHigh,
+                VendorId = g->VendorId,
+                DeviceId = g->DeviceId,
+                DedicatedVramBytes = g->DedicatedVramBytes,
+                OutputCount = g->OutputCount,
+                HasPrimaryDisplay = g->HasPrimaryDisplay != 0
+            };
+            col.Info.GpuAdapters.Add(item);
+            if (string.IsNullOrEmpty(col.Info.PrimaryGpuName) && item.HasPrimaryDisplay)
+            {
+                col.Info.PrimaryGpuName = item.Name;
+            }
+        }
+        catch { }
+    }
+
     private static string FormatVddStatus(byte present, byte openable, uint error)
     {
         if (present == 0) return "未安装";
@@ -265,8 +295,13 @@ internal static partial class DeviceProbeService
         try
         {
             nint ptr = GCHandle.ToIntPtr(gch);
+            PyrowaveCoreNative.pw_probe_gpu_adapters(&OnGpuAdapterEnumerated, ptr);
             PyrowaveCoreNative.pw_probe_displays(&OnDisplayEnumerated, ptr);
             PyrowaveCoreNative.pw_probe_audio_devices(&OnAudioDeviceEnumerated, ptr);
+            if (string.IsNullOrEmpty(collector.Info.PrimaryGpuName) && collector.Info.GpuAdapters.Count > 0)
+            {
+                collector.Info.PrimaryGpuName = collector.Info.GpuAdapters[0].Name;
+            }
 
             var vdd = new PyrowaveCoreNative.PwVddStatus
             {

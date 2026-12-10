@@ -5,9 +5,11 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace usbdisplay {
 
@@ -62,7 +64,11 @@ public:
 
     // Creates a temporary virtual display and waits up to wait_ms for Windows to expose
     // its active GDI device name (e.g. \\.\DISPLAY2).
-    bool create(const VirtualDisplayConfig &cfg, int wait_ms, std::string &error_out);
+    // Optional log_fn receives detailed driver/CCD diagnostic lines.
+    bool create(const VirtualDisplayConfig &cfg,
+                int wait_ms,
+                std::string &error_out,
+                const std::function<void(const std::string &)> &log_fn = nullptr);
 
     // Explicitly stops heartbeat, removes the temporary virtual display, and closes the driver handle.
     void destroy();
@@ -74,9 +80,27 @@ public:
     uint32_t output_target_id() const { return output_target_id_; }
 
 private:
-    bool create_sunshine(const VirtualDisplayConfig &cfg, std::string &error_out);
-    bool create_sudovda(const VirtualDisplayConfig &cfg, std::string &error_out);
-    bool wait_for_gdi_name(int wait_ms, std::string &error_out);
+    struct CcdTargetKey {
+        uint32_t adapter_low = 0;
+        int32_t adapter_high = 0;
+        uint32_t target_id = 0;
+        bool operator==(const CcdTargetKey &o) const {
+            return adapter_low == o.adapter_low && adapter_high == o.adapter_high && target_id == o.target_id;
+        }
+    };
+
+    bool create_sunshine(const VirtualDisplayConfig &cfg,
+                         std::string &error_out,
+                         const std::function<void(const std::string &)> &log_fn);
+    bool create_sudovda(const VirtualDisplayConfig &cfg,
+                        std::string &error_out,
+                        const std::function<void(const std::string &)> &log_fn);
+    bool wait_for_gdi_name(int wait_ms,
+                           const std::vector<CcdTargetKey> &pre_available_targets,
+                           const std::vector<std::wstring> &pre_active_gdis,
+                           const std::string &expected_name,
+                           std::string &error_out,
+                           const std::function<void(const std::string &)> &log_fn);
     void start_heartbeat(uint32_t interval_ms);
     void stop_heartbeat();
 

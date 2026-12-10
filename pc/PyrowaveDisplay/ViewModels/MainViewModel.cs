@@ -343,7 +343,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
 
         dev.IsBusy = true;
 
-        var opt = dev.BuildLaunchOptions(Settings.SelectedAudioDeviceName, testPattern);
+        var opt = dev.BuildLaunchOptions(Settings.SelectedAudioDeviceName, testPattern, Settings.SelectedGpuAdapter);
         var (ok, msg) = await _streamer.StartAsync(opt);
 
         if (ok)

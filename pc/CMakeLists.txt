@@ -1,9 +1,16 @@
 cmake_minimum_required(VERSION 3.22)
+cmake_policy(SET CMP0091 NEW)
 project(usb_display_pc LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(MSVC)
+    # Statically link MSVC C/C++ runtime (/MT) so pyrowave_core.dll has zero dependency on
+    # MSVCP140.dll / VCRUNTIME140.dll (works on fresh Windows 10/11 without VC++ Redistributable).
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 if(NOT WIN32)
     message(FATAL_ERROR "usb-display-pc targets Windows (DXGI Desktop Duplication + Vulkan PyroWave)")

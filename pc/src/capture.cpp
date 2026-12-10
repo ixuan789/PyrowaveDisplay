@@ -344,6 +344,103 @@ std::vector<DisplayInfo> enumerate_displays() {
     return result;
 }
 
+std::vector<GpuAdapterInfo> enumerate_gpu_adapters() {
+    std::vector<GpuAdapterInfo> result;
+    std::vector<GpuAdapterInfo> software_fallback;
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return result;
+
+    auto already_seen = [](const std::vector<GpuAdapterInfo> &list, LUID luid) {
+        for (const auto &item : list) {
+            if (item.luid.LowPart == luid.LowPart && item.luid.HighPart == luid.HighPart) return true;
+        }
+        return false;
+    };
+
+    // Query WDDM adapter type via gdi32.dll D3DKMT so Indirect Display Driver (IDD) proxy adapters
+    // (SudoVDA, Sunshine VDD, Parsec, etc.) are excluded from the physical render GPU list.
+    struct KmtOpenAdapterFromLuid {
+        LUID AdapterLuid;
+        uint32_t hAdapter;
+    };
+    struct KmtQueryAdapterInfo {
+        uint32_t hAdapter;
+        uint32_t Type;
+        void *pPrivateDriverData;
+        uint32_t PrivateDriverDataSize;
+    };
+    struct KmtCloseAdapter {
+        uint32_t hAdapter;
+    };
+    using FnOpenLuid = LONG(NTAPI *)(KmtOpenAdapterFromLuid *);
+    using FnQueryInfo = LONG(NTAPI *)(const KmtQueryAdapterInfo *);
+    using FnCloseAd = LONG(NTAPI *)(const KmtCloseAdapter *);
+
+    HMODULE hGdi32 = GetModuleHandleW(L"gdi32.dll");
+    auto fnOpenLuid = hGdi32 ? reinterpret_cast<FnOpenLuid>(GetProcAddress(hGdi32, "D3DKMTOpenAdapterFromLuid")) : nullptr;
+    auto fnQueryInfo = hGdi32 ? reinterpret_cast<FnQueryInfo>(GetProcAddress(hGdi32, "D3DKMTQueryAdapterInfo")) : nullptr;
+    auto fnCloseAd = hGdi32 ? reinterpret_cast<FnCloseAd>(GetProcAddress(hGdi32, "D3DKMTCloseAdapter")) : nullptr;
+
+    auto is_indirect_or_non_render = [&](LUID luid) -> bool {
+        if (!fnOpenLuid || !fnQueryInfo || !fnCloseAd) return false;
+        KmtOpenAdapterFromLuid open_req{luid, 0};
+        if (fnOpenLuid(&open_req) != 0 || open_req.hAdapter == 0) return false;
+        uint32_t adapter_type_bits = 0;
+        // KMTQAITYPE_ADAPTERTYPE = 15; D3DKMT_ADAPTERTYPE bitfields (d3dkmthk.h):
+        // bit 0: RenderSupported, bit 2: SoftwareDevice, bit 6: IndirectDisplayDevice
+        KmtQueryAdapterInfo q{open_req.hAdapter, 15u, &adapter_type_bits, sizeof(adapter_type_bits)};
+        LONG qrc = fnQueryInfo(&q);
+        KmtCloseAdapter close_req{open_req.hAdapter};
+        fnCloseAd(&close_req);
+        if (qrc != 0) return false;
+        const bool render_supported = (adapter_type_bits & (1u << 0)) != 0;
+        const bool software_dev = (adapter_type_bits & (1u << 2)) != 0;
+        const bool indirect_display = (adapter_type_bits & (1u << 6)) != 0;
+        return indirect_display || software_dev || !render_supported;
+    };
+
+    for (UINT a = 0;; a++) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(a, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 ad{};
+        if (FAILED(adapter->GetDesc1(&ad))) continue;
+
+        const bool is_sw = (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+        if (!is_sw && is_indirect_or_non_render(ad.AdapterLuid)) continue;
+        auto &target_list = is_sw ? software_fallback : result;
+        if (already_seen(target_list, ad.AdapterLuid)) continue;
+
+        GpuAdapterInfo info;
+        info.dxgi_adapter_index = a;
+        info.name = ad.Description;
+        info.luid = ad.AdapterLuid;
+        info.vendor_id = ad.VendorId;
+        info.device_id = ad.DeviceId;
+        info.dedicated_vram_bytes = static_cast<uint64_t>(ad.DedicatedVideoMemory);
+
+        for (UINT o = 0;; o++) {
+            ComPtr<IDXGIOutput> output;
+            if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC od{};
+            if (SUCCEEDED(output->GetDesc(&od)) && od.AttachedToDesktop) {
+                info.output_count++;
+                if (od.DesktopCoordinates.left == 0 && od.DesktopCoordinates.top == 0) {
+                    info.has_primary_display = true;
+                }
+            }
+        }
+        target_list.push_back(std::move(info));
+    }
+
+    if (result.empty()) {
+        result = std::move(software_fallback);
+    }
+    for (size_t i = 0; i < result.size(); i++) {
+        result[i].index = static_cast<int>(i);
+    }
+    return result;
+}
+
 DesktopCapture::~DesktopCapture() {
     shutdown();
 }
@@ -563,6 +660,16 @@ bool DesktopCapture::init_test_pattern(const DisplayInfo &display,
                                        bool enable_shared_interop,
                                        bool hdr_pattern,
                                        std::string &error_out) {
+    return init_test_pattern_on_adapter(
+        display.adapter_luid, width, height, enable_shared_interop, hdr_pattern, error_out);
+}
+
+bool DesktopCapture::init_test_pattern_on_adapter(LUID target_luid,
+                                                  int width,
+                                                  int height,
+                                                  bool enable_shared_interop,
+                                                  bool hdr_pattern,
+                                                  std::string &error_out) {
     shutdown();
     draw_cursor_ = false;
     src_w_ = width;
@@ -575,8 +682,41 @@ bool DesktopCapture::init_test_pattern(const DisplayInfo &display,
     if (FAILED(hr)) { error_out = hr_str("CreateDXGIFactory1 failed", hr); return false; }
 
     ComPtr<IDXGIAdapter1> adapter;
-    hr = factory->EnumAdapters1(display.adapter_index, &adapter);
-    if (FAILED(hr)) { error_out = hr_str("EnumAdapters1 failed", hr); return false; }
+    const bool has_luid = (target_luid.LowPart != 0 || target_luid.HighPart != 0);
+    if (has_luid) {
+        ComPtr<IDXGIFactory4> factory4;
+        if (SUCCEEDED(factory.As(&factory4))) {
+            factory4->EnumAdapterByLuid(target_luid, IID_PPV_ARGS(&adapter));
+        }
+        if (!adapter) {
+            for (UINT i = 0;; i++) {
+                ComPtr<IDXGIAdapter1> cand;
+                if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(cand->GetDesc1(&desc)) &&
+                    desc.AdapterLuid.LowPart == target_luid.LowPart &&
+                    desc.AdapterLuid.HighPart == target_luid.HighPart) {
+                    adapter = cand;
+                    break;
+                }
+            }
+        }
+    }
+    if (!adapter) {
+        for (UINT i = 0;; i++) {
+            ComPtr<IDXGIAdapter1> cand;
+            if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(cand->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                adapter = cand;
+                break;
+            }
+        }
+    }
+    if (!adapter) {
+        hr = factory->EnumAdapters1(0, &adapter);
+        if (FAILED(hr)) { error_out = hr_str("EnumAdapters1 failed", hr); return false; }
+    }
 
     DXGI_ADAPTER_DESC1 ad{};
     adapter->GetDesc1(&ad);

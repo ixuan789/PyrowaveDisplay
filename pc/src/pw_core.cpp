@@ -34,16 +34,21 @@
 // ---- Compile-time ABI layout verification (x64 MSVC <-> C# NativeAOT Sequential) ----
 static_assert(sizeof(PwDisplayInfo) == 220, "PwDisplayInfo size mismatch");
 static_assert(sizeof(PwAudioDeviceInfo) == 392, "PwAudioDeviceInfo size mismatch");
+static_assert(sizeof(PwGpuAdapterInfo) == 168, "PwGpuAdapterInfo size mismatch");
+static_assert(offsetof(PwGpuAdapterInfo, dedicated_vram_bytes) == 24, "PwGpuAdapterInfo.dedicated_vram_bytes alignment mismatch");
 static_assert(sizeof(PwVddStatus) == 16, "PwVddStatus size mismatch");
 static_assert(sizeof(PwTelemetry) == 80, "PwTelemetry size mismatch");
 static_assert(offsetof(PwTelemetry, enc_ms) == 16, "PwTelemetry.enc_ms alignment mismatch");
 static_assert(sizeof(PwSessionCallbacks) == 40, "PwSessionCallbacks size mismatch");
 static_assert(offsetof(PwSessionConfig, bitrate_mbps) == 112, "PwSessionConfig.bitrate_mbps alignment mismatch");
-static_assert(sizeof(PwSessionConfig) == 136, "PwSessionConfig size mismatch");
-static_assert(sizeof(PwBenchEncodeConfig) == 16, "PwBenchEncodeConfig size mismatch");
+static_assert(offsetof(PwSessionConfig, gpu_luid_low) == 136, "PwSessionConfig.gpu_luid_low alignment mismatch");
+static_assert(sizeof(PwSessionConfig) == 144, "PwSessionConfig size mismatch");
+static_assert(offsetof(PwBenchEncodeConfig, gpu_luid_low) == 16, "PwBenchEncodeConfig.gpu_luid_low alignment mismatch");
+static_assert(sizeof(PwBenchEncodeConfig) == 24, "PwBenchEncodeConfig size mismatch");
 static_assert(offsetof(PwBenchTierResult, avg_ms) == 24, "PwBenchTierResult.avg_ms alignment mismatch");
 static_assert(sizeof(PwBenchTierResult) == 80, "PwBenchTierResult size mismatch");
-static_assert(sizeof(PwBenchDecodeConfig) == 64, "PwBenchDecodeConfig size mismatch");
+static_assert(offsetof(PwBenchDecodeConfig, gpu_luid_low) == 64, "PwBenchDecodeConfig.gpu_luid_low alignment mismatch");
+static_assert(sizeof(PwBenchDecodeConfig) == 72, "PwBenchDecodeConfig size mismatch");
 static_assert(offsetof(PwBenchDecodeResult, avg_ms) == 16, "PwBenchDecodeResult.avg_ms alignment mismatch");
 static_assert(sizeof(PwBenchDecodeResult) == 304, "PwBenchDecodeResult size mismatch");
 
@@ -165,6 +170,8 @@ struct SessionOptions {
     uint8_t input_mask = 0x1F;
     uint8_t color_gamut = 1;
     uint8_t gamma_mode = 0;
+    bool has_gpu_luid = false;
+    LUID gpu_luid{};
 };
 
 void compute_virtual_size(const SessionOptions &opt, int dev_w, int dev_h, int &vdd_w, int &vdd_h) {
@@ -409,11 +416,60 @@ struct PwSession {
         set_state(PW_STATE_STARTING, PW_OK, "正在初始化会话...");
 
         auto initial_displays = usbdisplay::enumerate_displays();
-        if (initial_displays.empty()) {
+        auto gpu_adapters = usbdisplay::enumerate_gpu_adapters();
+        if (initial_displays.empty() && (!opt_.use_virtual || gpu_adapters.empty())) {
             log(PW_LOG_ERROR, "未检测到任何活动的 DXGI 显示器。");
             set_state(PW_STATE_ERROR, PW_ERR_INTERNAL, "未检测到活动显示器");
             running_.store(false, std::memory_order_release);
             return;
+        }
+
+        // Log detected GPUs and resolve target GPU LUID (user-selected vs Auto primary).
+        LUID target_gpu_luid{};
+        bool has_target_gpu = false;
+        std::string target_gpu_name;
+        for (const auto &g : gpu_adapters) {
+            char gmsg[256];
+            std::snprintf(gmsg, sizeof(gmsg),
+                          "[GPU %d] %s (VRAM %.1f GB, LUID %08lX:%08lX, outputs=%u%s)",
+                          g.index,
+                          wide_to_utf8(g.name).c_str(),
+                          static_cast<double>(g.dedicated_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                          static_cast<unsigned long>(g.luid.HighPart),
+                          static_cast<unsigned long>(g.luid.LowPart),
+                          g.output_count,
+                          g.has_primary_display ? ", 主屏" : "");
+            log(PW_LOG_DEBUG, gmsg);
+            if (opt_.has_gpu_luid &&
+                g.luid.LowPart == opt_.gpu_luid.LowPart &&
+                g.luid.HighPart == opt_.gpu_luid.HighPart) {
+                target_gpu_luid = g.luid;
+                has_target_gpu = true;
+                target_gpu_name = wide_to_utf8(g.name);
+            }
+        }
+        if (opt_.has_gpu_luid && !has_target_gpu) {
+            log(PW_LOG_WARN, "指定的显卡 LUID 未在当前 DXGI 适配器中找到，回退自动选择。");
+        }
+        if (!has_target_gpu) {
+            if (!initial_displays.empty()) {
+                target_gpu_luid = initial_displays[0].adapter_luid;
+                target_gpu_name = wide_to_utf8(initial_displays[0].adapter_name);
+                has_target_gpu = true;
+            } else if (!gpu_adapters.empty()) {
+                target_gpu_luid = gpu_adapters[0].luid;
+                target_gpu_name = wide_to_utf8(gpu_adapters[0].name);
+                has_target_gpu = true;
+            }
+        }
+        if (has_target_gpu) {
+            char msg[240];
+            std::snprintf(msg, sizeof(msg), "目标渲染/编码显卡 (%s): %s (LUID %08lX:%08lX)",
+                          opt_.has_gpu_luid ? "手动指定" : "自动跟随主屏",
+                          target_gpu_name.c_str(),
+                          static_cast<unsigned long>(target_gpu_luid.HighPart),
+                          static_cast<unsigned long>(target_gpu_luid.LowPart));
+            log(PW_LOG_INFO, msg);
         }
 
         const auto frame_interval = std::chrono::microseconds(1000000 / std::max(1, opt_.fps));
@@ -443,8 +499,8 @@ struct PwSession {
             vcfg.refresh_hz = vdd_refresh_hz;
             vcfg.physical_width_mm = opt_.phys_width_mm;
             vcfg.physical_height_mm = opt_.phys_height_mm;
-            vcfg.render_adapter_luid = initial_displays[0].adapter_luid;
-            vcfg.has_render_adapter = true;
+            vcfg.render_adapter_luid = target_gpu_luid;
+            vcfg.has_render_adapter = has_target_gpu;
             vcfg.enable_hdr = (opt_.hdr_mode > 0);
             vcfg.hdr_max_nits = opt_.hdr_max_nits;
             vcfg.display_name = opt_.device_name.empty() ? "USB Display" : opt_.device_name;
@@ -461,17 +517,19 @@ struct PwSession {
                 log(PW_LOG_INFO, msg);
             }
 
+            auto vdd_logger = [this](const std::string &m) { log(PW_LOG_DEBUG, m); };
             std::string vdd_err;
-            if (!vdd.create(vcfg, 6000, vdd_err)) {
+            if (!vdd.create(vcfg, 8000, vdd_err, vdd_logger)) {
                 if (vcfg.refresh_hz > opt_.fps) {
-                    char msg[220];
+                    char msg[320];
                     std::snprintf(msg, sizeof(msg),
-                                  "以 %dHz 声明虚拟副屏失败（%s），回退到 %dHz 重试...",
+                                  "以 %dHz 声明虚拟副屏失败（%s），等待拓扑释放后回退到 %dHz 重试...",
                                   vcfg.refresh_hz, vdd_err.c_str(), opt_.fps);
                     log(PW_LOG_WARN, msg);
+                    sleep_ms(350);
                     vcfg.refresh_hz = opt_.fps;
                     vdd_err.clear();
-                    if (!vdd.create(vcfg, 6000, vdd_err)) {
+                    if (!vdd.create(vcfg, 8000, vdd_err, vdd_logger)) {
                         log(PW_LOG_ERROR, "创建虚拟扩展屏失败: " + vdd_err);
                         set_state(PW_STATE_ERROR, PW_ERR_INTERNAL, vdd_err);
                         running_.store(false, std::memory_order_release);
@@ -561,7 +619,13 @@ struct PwSession {
                     displays = usbdisplay::enumerate_displays();
                 }
                 if (!found) {
-                    log(PW_LOG_WARN, "未在 DXGI 枚举中找到新建虚拟屏 " + wide_to_utf8(vdd.gdi_device_name()) + "，1 秒后重试...");
+                    std::string avail;
+                    for (const auto &d : displays) {
+                        if (!avail.empty()) avail += ", ";
+                        avail += wide_to_utf8(d.output_name) + "(" + wide_to_utf8(d.adapter_name) + ")";
+                    }
+                    log(PW_LOG_WARN, "未在 DXGI 枚举中找到新建虚拟屏 " + wide_to_utf8(vdd.gdi_device_name()) +
+                                     "（当前 DXGI: " + avail + "），1 秒后重试...");
                     sleep_ms(1000);
                     continue;
                 }
@@ -617,7 +681,10 @@ struct PwSession {
                     if (pat_h == 0) pat_h = disp.height;
                 }
                 compute_output_size(opt_, pat_w, pat_h, dev_w, dev_h, out_w, out_h);
-                if (!capture.init_test_pattern(disp, out_w, out_h, !force_cpu, use_hdr, err)) {
+                bool pat_ok = has_target_gpu
+                                  ? capture.init_test_pattern_on_adapter(target_gpu_luid, out_w, out_h, !force_cpu, use_hdr, err)
+                                  : capture.init_test_pattern(disp, out_w, out_h, !force_cpu, use_hdr, err);
+                if (!pat_ok) {
                     log(PW_LOG_WARN, "测试图初始化失败: " + err);
                     sleep_ms(1000);
                     continue;
@@ -631,8 +698,24 @@ struct PwSession {
                 compute_output_size(opt_, capture.source_width(), capture.source_height(), dev_w, dev_h, out_w, out_h);
             }
 
+            const LUID encode_luid = (opt_.has_gpu_luid && has_target_gpu) ? target_gpu_luid : capture.adapter_luid();
+            const bool same_gpu = (encode_luid.LowPart == capture.adapter_luid().LowPart &&
+                                   encode_luid.HighPart == capture.adapter_luid().HighPart);
+            if (!same_gpu) {
+                char msg[240];
+                std::snprintf(msg, sizeof(msg),
+                              "[GPU] 跨卡模式: 抓取显卡 LUID=%08lX:%08lX (%s) != 编码显卡 LUID=%08lX:%08lX (%s)，将使用 CPU 平面中转",
+                              static_cast<unsigned long>(capture.adapter_luid().HighPart),
+                              static_cast<unsigned long>(capture.adapter_luid().LowPart),
+                              wide_to_utf8(disp.adapter_name).c_str(),
+                              static_cast<unsigned long>(encode_luid.HighPart),
+                              static_cast<unsigned long>(encode_luid.LowPart),
+                              target_gpu_name.c_str());
+                log(PW_LOG_INFO, msg);
+            }
+
             usbdisplay::PyroEncoder encoder;
-            if (!encoder.init(capture.adapter_luid(),
+            if (!encoder.init(encode_luid,
                               capture.source_width(),
                               capture.source_height(),
                               out_w,
@@ -641,8 +724,8 @@ struct PwSession {
                               use_hdr,
                               capture.is_hdr_fp16(),
                               opt_.force_linear,
-                              force_cpu ? nullptr : capture.shared_texture_handle(),
-                              force_cpu ? nullptr : capture.shared_fence_handle(),
+                              (!force_cpu && same_gpu) ? capture.shared_texture_handle() : nullptr,
+                              (!force_cpu && same_gpu) ? capture.shared_fence_handle() : nullptr,
                               err)) {
                 log(PW_LOG_ERROR, "PyroWave 编码器初始化失败: " + err);
                 set_state(PW_STATE_ERROR, PW_ERR_INTERNAL, err);
@@ -1153,6 +1236,27 @@ PW_CORE_API int32_t PW_CALL pw_probe_audio_devices(PwAudioDeviceCallback cb, voi
     return static_cast<int32_t>(devs.size());
 }
 
+PW_CORE_API int32_t PW_CALL pw_probe_gpu_adapters(PwGpuAdapterCallback cb, void *user_data) {
+    auto gpus = usbdisplay::enumerate_gpu_adapters();
+    if (cb) {
+        for (const auto &g : gpus) {
+            PwGpuAdapterInfo info{};
+            info.struct_size = sizeof(PwGpuAdapterInfo);
+            info.index = g.index;
+            info.luid_low = g.luid.LowPart;
+            info.luid_high = g.luid.HighPart;
+            info.vendor_id = g.vendor_id;
+            info.device_id = g.device_id;
+            info.dedicated_vram_bytes = g.dedicated_vram_bytes;
+            info.output_count = g.output_count;
+            info.has_primary_display = g.has_primary_display ? 1u : 0u;
+            copy_utf8_trunc(info.name_utf8, sizeof(info.name_utf8), wide_to_utf8(g.name));
+            cb(&info, user_data);
+        }
+    }
+    return static_cast<int32_t>(gpus.size());
+}
+
 PW_CORE_API int32_t PW_CALL pw_probe_vdd_status(PwVddStatus *out_status) {
     if (!out_status) return PW_ERR_INVALID_ARG;
     if (out_status->struct_size != 0 && out_status->struct_size != sizeof(PwVddStatus)) {
@@ -1226,8 +1330,11 @@ PW_CORE_API PwSessionHandle PW_CALL pw_session_create(const PwSessionConfig *cfg
                            : 1000u;
     opt.orientation = cfg->orientation <= 4 ? cfg->orientation : 0u;
     opt.input_mask = static_cast<uint8_t>(cfg->input_mask & 0x1Fu);
-    opt.color_gamut = cfg->color_gamut <= 1 ? cfg->color_gamut : 0u;
+    opt.color_gamut = cfg->color_gamut <= 1 ? cfg->color_gamut : 1u;
     opt.gamma_mode = cfg->gamma_mode <= 1 ? cfg->gamma_mode : 0u;
+    opt.has_gpu_luid = (cfg->has_gpu_luid != 0);
+    opt.gpu_luid.LowPart = cfg->gpu_luid_low;
+    opt.gpu_luid.HighPart = cfg->gpu_luid_high;
 
     return new PwSession(opt, local_cbs);
 }
@@ -1279,10 +1386,21 @@ PW_CORE_API int32_t PW_CALL pw_bench_encode(const PwBenchEncodeConfig *cfg,
     if (!cfg || cfg->struct_size != sizeof(PwBenchEncodeConfig)) return PW_ERR_ABI_MISMATCH;
     if (out_max_eq_mpix) *out_max_eq_mpix = 0.0;
 
-    auto displays = usbdisplay::enumerate_displays();
-    if (displays.empty()) return PW_ERR_INTERNAL;
-    int sel = std::clamp(cfg->display_index, 0, static_cast<int>(displays.size()) - 1);
-    const auto &disp = displays[static_cast<size_t>(sel)];
+    LUID bench_luid{};
+    if (cfg->has_gpu_luid != 0) {
+        bench_luid.LowPart = cfg->gpu_luid_low;
+        bench_luid.HighPart = cfg->gpu_luid_high;
+    } else {
+        auto displays = usbdisplay::enumerate_displays();
+        if (!displays.empty()) {
+            int sel = std::clamp(cfg->display_index, 0, static_cast<int>(displays.size()) - 1);
+            bench_luid = displays[static_cast<size_t>(sel)].adapter_luid;
+        } else {
+            auto gpus = usbdisplay::enumerate_gpu_adapters();
+            if (gpus.empty()) return PW_ERR_INTERNAL;
+            bench_luid = gpus[0].luid;
+        }
+    }
 
     struct BenchTier {
         const char *id;
@@ -1326,7 +1444,7 @@ PW_CORE_API int32_t PW_CALL pw_bench_encode(const PwBenchEncodeConfig *cfg,
         usbdisplay::DesktopCapture cap;
         usbdisplay::PyroEncoder enc;
 
-        if (cap.init_test_pattern(disp, tier.w, tier.h, !force_cpu, use_hdr, err) &&
+        if (cap.init_test_pattern_on_adapter(bench_luid, tier.w, tier.h, !force_cpu, use_hdr, err) &&
             enc.init(cap.adapter_luid(),
                      cap.source_width(),
                      cap.source_height(),
@@ -1465,14 +1583,25 @@ PW_CORE_API int32_t PW_CALL pw_bench_decode(const PwBenchDecodeConfig *cfg,
     usbdisplay::WsaSession wsa;
     if (!wsa.ok()) return fail(PW_ERR_INTERNAL, "Winsock init failed");
 
-    auto displays = usbdisplay::enumerate_displays();
-    if (displays.empty()) return fail(PW_ERR_INTERNAL, "No active DXGI displays");
-    int sel = std::clamp(cfg->display_index, 0, static_cast<int>(displays.size()) - 1);
-    const auto &disp = displays[static_cast<size_t>(sel)];
+    LUID bench_luid{};
+    if (cfg->has_gpu_luid != 0) {
+        bench_luid.LowPart = cfg->gpu_luid_low;
+        bench_luid.HighPart = cfg->gpu_luid_high;
+    } else {
+        auto displays = usbdisplay::enumerate_displays();
+        if (!displays.empty()) {
+            int sel = std::clamp(cfg->display_index, 0, static_cast<int>(displays.size()) - 1);
+            bench_luid = displays[static_cast<size_t>(sel)].adapter_luid;
+        } else {
+            auto gpus = usbdisplay::enumerate_gpu_adapters();
+            if (gpus.empty()) return fail(PW_ERR_INTERNAL, "No active DXGI displays or GPUs");
+            bench_luid = gpus[0].luid;
+        }
+    }
 
     std::string err;
     usbdisplay::DesktopCapture cap;
-    if (!cap.init_test_pattern(disp, w, h, !force_cpu, use_hdr, err)) {
+    if (!cap.init_test_pattern_on_adapter(bench_luid, w, h, !force_cpu, use_hdr, err)) {
         return fail(PW_ERR_INTERNAL, "init_test_pattern: " + err);
     }
 

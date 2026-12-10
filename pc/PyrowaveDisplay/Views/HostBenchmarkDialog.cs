@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -65,7 +66,9 @@ internal static class HostBenchmarkDialog
         catch { }
     }
 
-    private static unsafe (int Rc, double MaxEq, string? ErrDetail) RunEncodeBenchNative(BenchState state)
+    private static unsafe (int Rc, double MaxEq, string? ErrDetail) RunEncodeBenchNative(
+        BenchState state,
+        GpuAdapterItem? targetGpu)
     {
         var gch = GCHandle.Alloc(state);
         try
@@ -76,7 +79,10 @@ internal static class HostBenchmarkDialog
                 DisplayIndex = 0,
                 HdrMode = -1,
                 ForceCpuUpload = 0,
-                ForceLinear = 0
+                ForceLinear = 0,
+                HasGpuLuid = (byte)(targetGpu is not null ? 1 : 0),
+                GpuLuidLow = targetGpu?.LuidLow ?? 0,
+                GpuLuidHigh = targetGpu?.LuidHigh ?? 0
             };
             double maxEq = 0;
             fixed (int* pCancel = &state.CancelFlag)
@@ -104,10 +110,12 @@ internal static class HostBenchmarkDialog
         XamlRoot xamlRoot,
         DeviceRegistryFile registry,
         HostEnvironmentInfo hostEnv,
-        Action<string> log)
+        Action<string> log,
+        GpuAdapterItem? preferredGpu = null)
     {
         var dispatcher = DispatcherQueue.GetForCurrentThread();
-        string gpuName = !string.IsNullOrWhiteSpace(hostEnv.PrimaryGpuName) ? hostEnv.PrimaryGpuName : "本机显卡";
+        GpuAdapterItem? selectedGpu = preferredGpu ?? hostEnv.GpuAdapters.Find(g => g.HasPrimaryDisplay) ?? (hostEnv.GpuAdapters.Count > 0 ? hostEnv.GpuAdapters[0] : null);
+        string gpuName = selectedGpu?.Name ?? (!string.IsNullOrWhiteSpace(hostEnv.PrimaryGpuName) ? hostEnv.PrimaryGpuName : "本机显卡");
         bool running = false;
         double measuredEqMPix = registry.HostMaxEncodeEqMPix;
         BenchState? activeState = null;
@@ -132,9 +140,41 @@ internal static class HostBenchmarkDialog
             }
         };
         var gpuStack = new StackPanel { Spacing = 2 };
-        gpuStack.Children.Add(new TextBlock { Text = gpuName, FontSize = 15, FontWeight = FontWeights.SemiBold });
+        var gpuTitleText = new TextBlock { Text = gpuName, FontSize = 15, FontWeight = FontWeights.SemiBold };
+        gpuStack.Children.Add(gpuTitleText);
         gpuStack.Children.Add(new TextBlock { Text = "Vulkan PyroWave 阶梯编码压力测试（最高 8K 240 Hz）", FontSize = 12, Opacity = 0.65 });
         Grid.SetColumn(gpuStack, 0);
+
+        ComboBox? gpuPicker = null;
+        if (hostEnv.GpuAdapters.Count > 1)
+        {
+            var labels = new string[hostEnv.GpuAdapters.Count];
+            int initIdx = 0;
+            for (int i = 0; i < hostEnv.GpuAdapters.Count; i++)
+            {
+                labels[i] = hostEnv.GpuAdapters[i].DisplayLabel;
+                if (selectedGpu is not null &&
+                    hostEnv.GpuAdapters[i].LuidLow == selectedGpu.LuidLow &&
+                    hostEnv.GpuAdapters[i].LuidHigh == selectedGpu.LuidHigh)
+                {
+                    initIdx = i;
+                }
+            }
+            gpuPicker = AppTheme.CreateComboBox(labels);
+            gpuPicker.HorizontalAlignment = HorizontalAlignment.Stretch;
+            gpuPicker.Width = double.NaN;
+            gpuPicker.SelectedIndex = initIdx;
+            gpuPicker.SelectionChanged += (_, _) =>
+            {
+                int idx = gpuPicker.SelectedIndex;
+                if (idx >= 0 && idx < hostEnv.GpuAdapters.Count)
+                {
+                    selectedGpu = hostEnv.GpuAdapters[idx];
+                    gpuName = selectedGpu.Name;
+                    gpuTitleText.Text = gpuName;
+                }
+            };
+        }
 
         var startBtn = new Button { Content = measuredEqMPix > 0 ? "重新检测" : "开始检测", Width = 110 };
         AppTheme.ApplyAccentButton(startBtn);
@@ -185,6 +225,7 @@ internal static class HostBenchmarkDialog
 
         var body = new StackPanel { Spacing = 12, Width = 480 };
         body.Children.Add(headerGrid);
+        if (gpuPicker is not null) body.Children.Add(gpuPicker);
         body.Children.Add(rowsStack);
         body.Children.Add(resultCard);
 
@@ -211,18 +252,22 @@ internal static class HostBenchmarkDialog
             if (running) return;
             if (!PyrowaveCoreNative.TryCheckDllLoaded(out var dllErr))
             {
-                resultTitle.Text = "未找到核心库";
+                string dllPath = Path.Combine(AppContext.BaseDirectory, PyrowaveCoreNative.DllName);
+                resultTitle.Text = File.Exists(dllPath) ? "核心库加载失败" : "未找到核心库";
                 resultSub.Text = dllErr;
+                log($"[本机编码检测] {resultTitle.Text}: {dllErr}");
                 return;
             }
 
             running = true;
             startBtn.IsEnabled = false;
+            if (gpuPicker is not null) gpuPicker.IsEnabled = false;
             dialog.IsPrimaryButtonEnabled = false;
             ResetTierRows();
             if (rowUis.Count > 0) rowUis[0].SetRunning();
             resultTitle.Text = "正在运行 Vulkan 编码测试...";
-            resultSub.Text = "依次评估 7 档分辨率与帧率压力，请稍候";
+            resultSub.Text = $"测试显卡：{gpuName} · 依次评估 7 档分辨率与帧率压力，请稍候";
+            log($"[本机编码检测] 开始测试显卡: {gpuName}{(selectedGpu is not null ? $" (LUID {selectedGpu.LuidHigh:X8}:{selectedGpu.LuidLow:X8})" : "")}");
 
             double bestEq = 0;
             BenchState? state = null;
@@ -266,7 +311,8 @@ internal static class HostBenchmarkDialog
             });
             activeState = state;
 
-            var (rc, doneEq, errDetail) = await Task.Run(() => RunEncodeBenchNative(state));
+            var gpuSnapshot = selectedGpu;
+            var (rc, doneEq, errDetail) = await Task.Run(() => RunEncodeBenchNative(state, gpuSnapshot));
 
             if (Volatile.Read(ref state.CancelFlag) != 0)
             {
@@ -293,6 +339,7 @@ internal static class HostBenchmarkDialog
             running = false;
             startBtn.Content = "重新检测";
             startBtn.IsEnabled = true;
+            if (gpuPicker is not null) gpuPicker.IsEnabled = true;
         };
 
         var result = await dialog.ShowAsync();

@@ -37,6 +37,17 @@ void PW_CALL on_display_cb(const PwDisplayInfo *d, void *) {
                 d->adapter_name_utf8);
 }
 
+void PW_CALL on_gpu_cb(const PwGpuAdapterInfo *g, void *) {
+    std::printf("  [%d] %s  VRAM: %.1f GB  LUID: %08X:%08X  outputs=%u%s\n",
+                g->index,
+                g->name_utf8,
+                static_cast<double>(g->dedicated_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                g->luid_high,
+                g->luid_low,
+                g->output_count,
+                g->has_primary_display ? " [主屏]" : "");
+}
+
 void PW_CALL on_audio_cb(const PwAudioDeviceInfo *a, void *ud) {
     int *idx = static_cast<int *>(ud);
     std::printf("  [%d] %s%s\n", (*idx)++, a->name_utf8, a->is_default ? " [默认]" : "");
@@ -91,6 +102,7 @@ void print_usage() {
         "  --list              列出显示器、虚拟屏驱动与音频设备\n"
         "  --virtual           新建临时虚拟扩展副屏（--vdd auto|sunshine|sudovda）\n"
         "  --display <N>       镜像指定显示器序号\n"
+        "  --gpu <序号|名称>   指定渲染/编码显卡（默认自动跟随主屏）\n"
         "  --width <W> --height <H> --fps <N> --bitrate <Mbps> --chroma <444|420>\n"
         "  --hdr | --sdr       HDR10 或强制 SDR\n"
         "  --serial <ID> --adb <路径> --no-adb --no-launch --no-audio --audio-device <名>\n"
@@ -117,7 +129,7 @@ int main(int argc, char **argv) {
     double duration_sec = 0.0;
     uint16_t bench_duration_ms = 3000;
 
-    std::string serial, adb_exe, device_name, device_guid, audio_device, host = "127.0.0.1";
+    std::string serial, adb_exe, device_name, device_guid, audio_device, gpu_filter, host = "127.0.0.1";
 
     PwSessionConfig cfg{};
     cfg.struct_size = sizeof(PwSessionConfig);
@@ -162,6 +174,7 @@ int main(int argc, char **argv) {
         else if (a == "--linear") cfg.force_linear = 1;
         else if (a == "--test-pattern") cfg.test_pattern = 1;
         else if (a == "--display") { const char *v = need_val(i, a.c_str()); if (!v) return 2; cfg.display_index = std::atoi(v); }
+        else if (a == "--gpu") { const char *v = need_val(i, a.c_str()); if (!v) return 2; gpu_filter = v; }
         else if (a == "--width") { const char *v = need_val(i, a.c_str()); if (!v) return 2; cfg.width = std::atoi(v); }
         else if (a == "--height") { const char *v = need_val(i, a.c_str()); if (!v) return 2; cfg.height = std::atoi(v); }
         else if (a == "--fps") { const char *v = need_val(i, a.c_str()); if (!v) return 2; cfg.fps = std::atoi(v); }
@@ -213,6 +226,8 @@ int main(int argc, char **argv) {
     }
 
     if (list_only) {
+        std::printf("显卡适配器:\n");
+        pw_probe_gpu_adapters(on_gpu_cb, nullptr);
         std::printf("活动显示器:\n");
         pw_probe_displays(on_display_cb, nullptr);
         PwVddStatus vdd{};
@@ -227,6 +242,44 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (!gpu_filter.empty()) {
+        struct GpuMatch {
+            std::string filter;
+            bool found = false;
+            uint32_t low = 0;
+            int32_t high = 0;
+            std::string name;
+        } gm{gpu_filter};
+        pw_probe_gpu_adapters(
+            [](const PwGpuAdapterInfo *g, void *ud) {
+                auto *m = static_cast<GpuMatch *>(ud);
+                if (m->found) return;
+                char *endp = nullptr;
+                long idx = std::strtol(m->filter.c_str(), &endp, 10);
+                if (endp && *endp == '\0' && idx == g->index) {
+                    m->found = true; m->low = g->luid_low; m->high = g->luid_high; m->name = g->name_utf8;
+                    return;
+                }
+                auto ascii_lower = [](std::string s) {
+                    for (char &c : s) {
+                        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    }
+                    return s;
+                };
+                if (ascii_lower(g->name_utf8).find(ascii_lower(m->filter)) != std::string::npos) {
+                    m->found = true; m->low = g->luid_low; m->high = g->luid_high; m->name = g->name_utf8;
+                }
+            },
+            &gm);
+        if (!gm.found) {
+            std::fprintf(stderr, "未找到匹配的显卡: %s（使用 --list 查看可用显卡）\n", gpu_filter.c_str());
+            return 2;
+        }
+        cfg.has_gpu_luid = 1;
+        cfg.gpu_luid_low = gm.low;
+        cfg.gpu_luid_high = gm.high;
+    }
+
     if (bench_encode) {
         PwBenchEncodeConfig bcfg{};
         bcfg.struct_size = sizeof(bcfg);
@@ -234,6 +287,9 @@ int main(int argc, char **argv) {
         bcfg.hdr_mode = cfg.hdr_mode;
         bcfg.force_cpu_upload = cfg.force_cpu_upload;
         bcfg.force_linear = cfg.force_linear;
+        bcfg.has_gpu_luid = cfg.has_gpu_luid;
+        bcfg.gpu_luid_low = cfg.gpu_luid_low;
+        bcfg.gpu_luid_high = cfg.gpu_luid_high;
         volatile int32_t cancel = 0;
         double max_eq = 0.0;
         pw_bench_encode(&bcfg, on_bench_tier_cb, &cancel, nullptr, &max_eq);
@@ -257,6 +313,9 @@ int main(int argc, char **argv) {
         dcfg.use_adb = cfg.use_adb;
         dcfg.force_cpu_upload = cfg.force_cpu_upload;
         dcfg.force_linear = cfg.force_linear;
+        dcfg.has_gpu_luid = cfg.has_gpu_luid;
+        dcfg.gpu_luid_low = cfg.gpu_luid_low;
+        dcfg.gpu_luid_high = cfg.gpu_luid_high;
 
         PwBenchDecodeResult res{};
         res.struct_size = sizeof(res);

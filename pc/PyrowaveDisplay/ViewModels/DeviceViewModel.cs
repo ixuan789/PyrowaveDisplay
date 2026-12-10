@@ -901,7 +901,7 @@ internal sealed class DeviceViewModel : ObservableObject
         return $"{Model.NativeWidth} × {Model.NativeHeight} · 最高 {maxHz} Hz · {Model.UsbSpeed}";
     }
 
-    public StreamLaunchOptions BuildLaunchOptions(string? audioDevice, bool testPattern)
+    public StreamLaunchOptions BuildLaunchOptions(string? audioDevice, bool testPattern, GpuAdapterItem? preferredGpu = null)
     {
         var res = (Model.SelectedResolutionIndex >= 0 && Model.SelectedResolutionIndex < Model.Resolutions.Count)
             ? Model.Resolutions[Model.SelectedResolutionIndex]
@@ -941,7 +941,10 @@ internal sealed class DeviceViewModel : ObservableObject
             InputMask = StreamerService.ComputeInputMask(Model),
             EnableAudio = enableAudio,
             AudioDevice = enableAudio ? audioDevice : null,
-            TestPattern = testPattern
+            TestPattern = testPattern,
+            HasGpuLuid = preferredGpu is not null,
+            GpuLuidLow = preferredGpu?.LuidLow ?? 0,
+            GpuLuidHigh = preferredGpu?.LuidHigh ?? 0
         };
     }
 

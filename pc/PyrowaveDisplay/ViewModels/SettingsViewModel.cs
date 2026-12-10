@@ -13,11 +13,13 @@ internal sealed class SettingsViewModel : ObservableObject
     public static readonly string[] ThemeLabels = ["跟随系统", "浅色", "深色"];
 
     private readonly MainViewModel _main;
-    private readonly Queue<string> _logLines = new(240);
+    private readonly Queue<string> _logLines = new(500);
     private readonly RelayCommand _openRegistryFolderCommand;
 
     private DeviceRegistryFile _registry = new();
     private HostEnvironmentInfo _hostEnv = new();
+    private List<string> _gpuDeviceItems = ["自动（跟随主屏）"];
+    private int _selectedGpuIndex;
     private List<string> _audioDeviceItems = ["跟随系统默认"];
     private int _selectedAudioIndex;
     private int _selectedThemeIndex;
@@ -31,8 +33,34 @@ internal sealed class SettingsViewModel : ObservableObject
         _openRegistryFolderCommand = new RelayCommand(OpenRegistryFolder);
     }
 
+    public IReadOnlyList<string> GpuDeviceItems => _gpuDeviceItems;
     public IReadOnlyList<string> AudioDeviceItems => _audioDeviceItems;
     public IReadOnlyList<string> ThemeItems => ThemeLabels;
+
+    public int SelectedGpuIndex
+    {
+        get => _selectedGpuIndex;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, Math.Max(0, _gpuDeviceItems.Count - 1));
+            if (!SetProperty(ref _selectedGpuIndex, clamped)) return;
+            var gpu = SelectedGpuAdapter;
+            string prefName = gpu?.Name ?? "";
+            if (!string.Equals(_registry.PreferredGpuName, prefName, StringComparison.Ordinal))
+            {
+                _registry.PreferredGpuName = prefName;
+                _main.SaveRegistry();
+                AppendLog(gpu is null
+                    ? "渲染/编码显卡已设为：自动（跟随主屏）"
+                    : $"渲染/编码显卡已指定：{gpu.DisplayLabel} (LUID {gpu.LuidHigh:X8}:{gpu.LuidLow:X8})");
+            }
+        }
+    }
+
+    public GpuAdapterItem? SelectedGpuAdapter =>
+        _selectedGpuIndex > 0 && (_selectedGpuIndex - 1) < _hostEnv.GpuAdapters.Count
+            ? _hostEnv.GpuAdapters[_selectedGpuIndex - 1]
+            : null;
 
     public int SelectedAudioIndex
     {
@@ -115,6 +143,24 @@ internal sealed class SettingsViewModel : ObservableObject
         _registry = registry;
         _hostEnv = hostEnv;
 
+        var gpuItems = new List<string> { "自动（跟随主屏）" };
+        foreach (var g in hostEnv.GpuAdapters) gpuItems.Add(g.DisplayLabel);
+        _gpuDeviceItems = gpuItems;
+
+        int matchedGpuIdx = 0;
+        if (!string.IsNullOrWhiteSpace(registry.PreferredGpuName))
+        {
+            for (int i = 0; i < hostEnv.GpuAdapters.Count; i++)
+            {
+                if (string.Equals(hostEnv.GpuAdapters[i].Name, registry.PreferredGpuName, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedGpuIdx = i + 1;
+                    break;
+                }
+            }
+        }
+        _selectedGpuIndex = matchedGpuIdx;
+
         var items = new List<string> { "跟随系统默认" };
         items.AddRange(hostEnv.AudioDevices);
         _audioDeviceItems = items;
@@ -123,6 +169,11 @@ internal sealed class SettingsViewModel : ObservableObject
         var diagLines = new List<string>();
         if (!string.IsNullOrEmpty(hostEnv.CoreDllStatus))
             diagLines.Add($"核心引擎: {hostEnv.CoreDllStatus}");
+        if (hostEnv.GpuAdapters.Count > 0)
+        {
+            foreach (var g in hostEnv.GpuAdapters) diagLines.Add(g.DiagLine);
+            diagLines.Add($"当前显卡策略: {(SelectedGpuAdapter is { } selGpu ? $"手动指定 -> {selGpu.DisplayLabel}" : "自动（跟随主屏）")}");
+        }
         diagLines.AddRange(hostEnv.Displays);
         diagLines.Add($"SudoVDA: {hostEnv.SudoVdaStatus}");
         diagLines.Add($"Sunshine VDD: {hostEnv.SunshineVddStatus}");
@@ -131,6 +182,8 @@ internal sealed class SettingsViewModel : ObservableObject
         diagLines.Add($"管理员权限: {(ElevationService.IsElevated ? "已提权" : "标准用户（按需 UAC）")}");
         DiagnosticsTopology = string.Join("\n", diagLines);
 
+        OnPropertyChanged(nameof(GpuDeviceItems));
+        OnPropertyChanged(nameof(SelectedGpuIndex));
         OnPropertyChanged(nameof(AudioDeviceItems));
         OnPropertyChanged(nameof(SelectedAudioIndex));
         OnPropertyChanged(nameof(AutoStartElevated));
@@ -172,7 +225,7 @@ internal sealed class SettingsViewModel : ObservableObject
 
     public void AppendLog(string message)
     {
-        if (_logLines.Count >= 240) _logLines.Dequeue();
+        if (_logLines.Count >= 500) _logLines.Dequeue();
         _logLines.Enqueue($"[{DateTime.Now:HH:mm:ss}] {message}");
         DiagnosticsLogs = string.Join(Environment.NewLine, _logLines);
     }

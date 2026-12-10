@@ -8,7 +8,7 @@
 #endif
 #define PW_CALL __cdecl
 
-#define PW_CORE_ABI_VERSION 1u
+#define PW_CORE_ABI_VERSION 2u
 
 #ifdef __cplusplus
 extern "C" {
@@ -75,6 +75,20 @@ typedef struct PwAudioDeviceInfo {
     char     name_utf8[256];
 } PwAudioDeviceInfo;
 
+typedef struct PwGpuAdapterInfo {
+    uint32_t struct_size;
+    int32_t  index;
+    uint32_t luid_low;
+    int32_t  luid_high;
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint64_t dedicated_vram_bytes;
+    uint32_t output_count;
+    uint8_t  has_primary_display;
+    uint8_t  _pad[3];
+    char     name_utf8[128];
+} PwGpuAdapterInfo;
+
 typedef struct PwVddStatus {
     uint32_t struct_size;
     uint8_t  sunshine_present;
@@ -87,10 +101,12 @@ typedef struct PwVddStatus {
 
 typedef void (PW_CALL *PwDisplayCallback)(const PwDisplayInfo* info, void* user_data);
 typedef void (PW_CALL *PwAudioDeviceCallback)(const PwAudioDeviceInfo* info, void* user_data);
+typedef void (PW_CALL *PwGpuAdapterCallback)(const PwGpuAdapterInfo* info, void* user_data);
 
 PW_CORE_API uint32_t PW_CALL pw_core_abi_version(void);
 PW_CORE_API int32_t  PW_CALL pw_probe_displays(PwDisplayCallback cb, void* user_data);
 PW_CORE_API int32_t  PW_CALL pw_probe_audio_devices(PwAudioDeviceCallback cb, void* user_data);
+PW_CORE_API int32_t  PW_CALL pw_probe_gpu_adapters(PwGpuAdapterCallback cb, void* user_data);
 PW_CORE_API int32_t  PW_CALL pw_probe_vdd_status(PwVddStatus* out_status);
 
 /* ---- 2. Session configuration, strongly-typed callbacks & lifecycle ---- */
@@ -166,7 +182,9 @@ typedef struct PwSessionConfig {
     uint8_t     input_mask;         /* bit0..4: Touch/Stylus/Kbd/Mouse/Gamepad */
     uint8_t     color_gamut;        /* 0=standard, 1=wide */
     uint8_t     gamma_mode;         /* 0=standard, 1=2.2 */
-    uint8_t     _pad1;
+    uint8_t     has_gpu_luid;       /* 0=auto (primary display GPU), 1=use gpu_luid_* */
+    uint32_t    gpu_luid_low;
+    int32_t     gpu_luid_high;
 } PwSessionConfig;
 
 PW_CORE_API PwSessionHandle PW_CALL pw_session_create(const PwSessionConfig* cfg, const PwSessionCallbacks* cbs);
@@ -189,7 +207,10 @@ typedef struct PwBenchEncodeConfig {
     int32_t  hdr_mode;
     uint8_t  force_cpu_upload;
     uint8_t  force_linear;
-    uint8_t  _pad[2];
+    uint8_t  has_gpu_luid;
+    uint8_t  _pad0;
+    uint32_t gpu_luid_low;
+    int32_t  gpu_luid_high;
 } PwBenchEncodeConfig;
 
 typedef struct PwBenchTierResult {
@@ -232,6 +253,10 @@ typedef struct PwBenchDecodeConfig {
     uint8_t     use_adb;
     uint8_t     force_cpu_upload;
     uint8_t     force_linear;
+    uint8_t     has_gpu_luid;
+    uint8_t     _pad1[3];
+    uint32_t    gpu_luid_low;
+    int32_t     gpu_luid_high;
 } PwBenchDecodeConfig;
 
 typedef struct PwBenchDecodeResult {

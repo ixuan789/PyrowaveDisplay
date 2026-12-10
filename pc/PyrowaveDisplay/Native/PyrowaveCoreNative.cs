@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -51,7 +52,7 @@ internal enum PwVddBackend : int
 internal static unsafe class PyrowaveCoreNative
 {
     public const string DllName = "pyrowave_core.dll";
-    public const uint ExpectedAbiVersion = 1;
+    public const uint ExpectedAbiVersion = 2;
 
     // ---- 1. Host capability probing ----
 
@@ -82,6 +83,24 @@ internal static unsafe class PyrowaveCoreNative
         private byte _pad2;
         public fixed byte IdUtf8[128];
         public fixed byte NameUtf8[256];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PwGpuAdapterInfo
+    {
+        public uint StructSize;
+        public int Index;
+        public uint LuidLow;
+        public int LuidHigh;
+        public uint VendorId;
+        public uint DeviceId;
+        public ulong DedicatedVramBytes;
+        public uint OutputCount;
+        public byte HasPrimaryDisplay;
+        private byte _pad0;
+        private byte _pad1;
+        private byte _pad2;
+        public fixed byte NameUtf8[128];
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -172,7 +191,9 @@ internal static unsafe class PyrowaveCoreNative
         public byte InputMask;
         public byte ColorGamut;
         public byte GammaMode;
-        private byte _pad1;
+        public byte HasGpuLuid;
+        public uint GpuLuidLow;
+        public int GpuLuidHigh;
     }
 
     // ---- 3. Benchmarks ----
@@ -185,8 +206,10 @@ internal static unsafe class PyrowaveCoreNative
         public int HdrMode;
         public byte ForceCpuUpload;
         public byte ForceLinear;
+        public byte HasGpuLuid;
         private byte _pad0;
-        private byte _pad1;
+        public uint GpuLuidLow;
+        public int GpuLuidHigh;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -226,6 +249,12 @@ internal static unsafe class PyrowaveCoreNative
         public byte UseAdb;
         public byte ForceCpuUpload;
         public byte ForceLinear;
+        public byte HasGpuLuid;
+        private byte _pad1;
+        private byte _pad2;
+        private byte _pad3;
+        public uint GpuLuidLow;
+        public int GpuLuidHigh;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -258,6 +287,11 @@ internal static unsafe class PyrowaveCoreNative
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int pw_probe_audio_devices(
         delegate* unmanaged[Cdecl]<PwAudioDeviceInfo*, nint, void> cb,
+        nint userData);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int pw_probe_gpu_adapters(
+        delegate* unmanaged[Cdecl]<PwGpuAdapterInfo*, nint, void> cb,
         nint userData);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -329,8 +363,38 @@ internal static unsafe class PyrowaveCoreNative
         return buf;
     }
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint LoadLibraryExW(string lpLibFileName, nint hFile, uint dwFlags);
+
+    private const uint LOAD_WITH_ALTERED_SEARCH_PATH = 0x00000008;
+    private static bool _preloaded;
+
     public static bool TryCheckDllLoaded(out string errorMessage)
     {
+        string fullPath = Path.Combine(AppContext.BaseDirectory, DllName);
+        if (!_preloaded && File.Exists(fullPath))
+        {
+            nint h = LoadLibraryExW(fullPath, 0, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (h != 0)
+            {
+                _preloaded = true;
+            }
+            else
+            {
+                int win32Err = Marshal.GetLastWin32Error();
+                string hint = win32Err switch
+                {
+                    126 => "缺少系统依赖 DLL（如 Vulkan/VC++ 运行库）或被安全软件拦截",
+                    127 => "系统依赖 DLL 版本过旧（缺少入口点）",
+                    193 => "DLL 架构不匹配（需要 x64 版本）",
+                    5 => "权限不足或被安全软件阻止访问",
+                    _ => "请检查文件完整性或安全软件拦截记录"
+                };
+                errorMessage = $"pyrowave_core.dll 存在但加载失败 (Win32 error {win32Err} / 0x{win32Err:X}：{hint})";
+                return false;
+            }
+        }
+
         try
         {
             uint ver = pw_core_abi_version();
@@ -344,7 +408,9 @@ internal static unsafe class PyrowaveCoreNative
         }
         catch (DllNotFoundException)
         {
-            errorMessage = "未找到 pyrowave_core.dll，请先构建核心库并放置于程序目录";
+            errorMessage = File.Exists(fullPath)
+                ? "pyrowave_core.dll 存在但依赖加载失败，请确认已完整解压压缩包"
+                : $"未找到 {DllName}，请确认已将压缩包内全部文件解压至同一目录";
             return false;
         }
         catch (Exception ex)

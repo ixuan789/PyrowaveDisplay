@@ -122,7 +122,8 @@ internal static class NewDeviceWizardDialog
         int fps,
         bool chroma444,
         bool hdr,
-        CancelBox cancelBox) => Task.Run(() => RunSingleDecodeTierNative(serial, width, height, fps, chroma444, hdr, cancelBox));
+        GpuAdapterItem? preferredGpu,
+        CancelBox cancelBox) => Task.Run(() => RunSingleDecodeTierNative(serial, width, height, fps, chroma444, hdr, preferredGpu, cancelBox));
 
     private static unsafe DecodeResultSnapshot RunSingleDecodeTierNative(
         string serial,
@@ -131,6 +132,7 @@ internal static class NewDeviceWizardDialog
         int fps,
         bool chroma444,
         bool hdr,
+        GpuAdapterItem? preferredGpu,
         CancelBox cancelBox)
     {
         byte[]? serialBytes = PyrowaveCoreNative.ToNullTerminatedUtf8(serial);
@@ -155,7 +157,10 @@ internal static class NewDeviceWizardDialog
                 Chroma444 = (byte)(chroma444 ? 1 : 0),
                 UseAdb = 1,
                 ForceCpuUpload = 0,
-                ForceLinear = 0
+                ForceLinear = 0,
+                HasGpuLuid = (byte)(preferredGpu is not null ? 1 : 0),
+                GpuLuidLow = preferredGpu?.LuidLow ?? 0,
+                GpuLuidHigh = preferredGpu?.LuidHigh ?? 0
             };
 
             var res = new PyrowaveCoreNative.PwBenchDecodeResult
@@ -193,7 +198,8 @@ internal static class NewDeviceWizardDialog
         XamlRoot xamlRoot,
         DeviceProfile dev,
         DeviceRegistryFile registry,
-        Action<string> log)
+        Action<string> log,
+        GpuAdapterItem? preferredGpu = null)
     {
         var dispatcher = DispatcherQueue.GetForCurrentThread();
         int step = 0;
@@ -507,8 +513,10 @@ internal static class NewDeviceWizardDialog
                 {
                     if (!PyrowaveCoreNative.TryCheckDllLoaded(out var dllErr))
                     {
-                        resVal.Text = "未找到核心库";
+                        string dllPath = System.IO.Path.Combine(AppContext.BaseDirectory, PyrowaveCoreNative.DllName);
+                        resVal.Text = System.IO.File.Exists(dllPath) ? "核心库加载失败" : "未找到核心库";
                         resSub.Text = dllErr;
+                        log($"[设备解码评估] {resVal.Text}: {dllErr}");
                         return;
                     }
 
@@ -548,7 +556,7 @@ internal static class NewDeviceWizardDialog
                             rowUi.SetRunning();
 
                             var snap = await RunSingleDecodeTierAsync(
-                                dev.Serial, dev.NativeWidth, dev.NativeHeight, hz, c444, dev.SupportsHdr, cancelBox);
+                                dev.Serial, dev.NativeWidth, dev.NativeHeight, hz, c444, dev.SupportsHdr, preferredGpu, cancelBox);
 
                             if (Volatile.Read(ref cancelBox.CancelFlag) != 0) break;
 

@@ -26,7 +26,20 @@ struct DisplayInfo {
     LUID adapter_luid{};
 };
 
+struct GpuAdapterInfo {
+    int index = 0;
+    uint32_t dxgi_adapter_index = 0;
+    std::wstring name;
+    LUID luid{};
+    uint32_t vendor_id = 0;
+    uint32_t device_id = 0;
+    uint64_t dedicated_vram_bytes = 0;
+    uint32_t output_count = 0;
+    bool has_primary_display = false;
+};
+
 std::vector<DisplayInfo> enumerate_displays();
+std::vector<GpuAdapterInfo> enumerate_gpu_adapters();
 
 enum class CaptureStatus {
     FrameReady,   // Desktop or cursor changed; desktop texture updated
@@ -68,6 +81,15 @@ public:
                            bool enable_shared_interop,
                            bool hdr_pattern,
                            std::string &error_out);
+
+    // Same as init_test_pattern, targeting any hardware GPU adapter directly by LUID
+    // (works even for discrete GPUs with zero attached monitors).
+    bool init_test_pattern_on_adapter(LUID adapter_luid,
+                                      int width,
+                                      int height,
+                                      bool enable_shared_interop,
+                                      bool hdr_pattern,
+                                      std::string &error_out);
 
     // Renders an animated calibration pattern (color bars, gray ramp, 1px borders, moving bar)
     // onto desktop_tex_.

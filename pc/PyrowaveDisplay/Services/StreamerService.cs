@@ -28,6 +28,9 @@ internal sealed class StreamLaunchOptions
     public bool EnableAudio { get; init; } = true;
     public string? AudioDevice { get; init; }
     public bool TestPattern { get; init; }
+    public bool HasGpuLuid { get; init; }
+    public uint GpuLuidLow { get; init; }
+    public int GpuLuidHigh { get; init; }
 }
 
 /// <summary>
@@ -36,7 +39,7 @@ internal sealed class StreamLaunchOptions
 /// </summary>
 internal sealed class StreamerService : IDisposable
 {
-    private const int MaxLogLines = 200;
+    private const int MaxLogLines = 500;
 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _sessionLock = new();
@@ -323,7 +326,10 @@ internal sealed class StreamerService : IDisposable
                 Orientation = MapOrientationToProtocol(opt.OrientationMode),
                 InputMask = opt.InputMask,
                 ColorGamut = (byte)Math.Clamp(opt.ColorGamutMode, 0, 1),
-                GammaMode = (byte)Math.Clamp(opt.GammaMode, 0, 1)
+                GammaMode = (byte)Math.Clamp(opt.GammaMode, 0, 1),
+                HasGpuLuid = (byte)(opt.HasGpuLuid ? 1 : 0),
+                GpuLuidLow = opt.GpuLuidLow,
+                GpuLuidHigh = opt.GpuLuidHigh
             };
 
             var cbs = new PyrowaveCoreNative.PwSessionCallbacks
@@ -433,6 +439,7 @@ internal sealed class StreamerService : IDisposable
             {
                 PwLogLevel.Error => $"[ERR] {msg}",
                 PwLogLevel.Warn => $"[WARN] {msg}",
+                PwLogLevel.Debug => $"[DBG] {msg}",
                 _ => msg
             };
             self.PushLog(formatted);

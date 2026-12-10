@@ -85,10 +85,38 @@ public sealed class DeviceProfile
         : DisplayName;
 }
 
+public sealed class GpuAdapterItem
+{
+    public int Index { get; init; }
+    public string Name { get; init; } = "";
+    public uint LuidLow { get; init; }
+    public int LuidHigh { get; init; }
+    public uint VendorId { get; init; }
+    public uint DeviceId { get; init; }
+    public ulong DedicatedVramBytes { get; init; }
+    public uint OutputCount { get; init; }
+    public bool HasPrimaryDisplay { get; init; }
+
+    public string DisplayLabel
+    {
+        get
+        {
+            double gb = DedicatedVramBytes / (1024.0 * 1024.0 * 1024.0);
+            string vram = gb >= 0.5 ? $"{gb:0.0} GB" : $"{DedicatedVramBytes / (1024.0 * 1024.0):0} MB";
+            string tag = HasPrimaryDisplay ? " [主屏]" : "";
+            return $"{Name} ({vram}){tag}";
+        }
+    }
+
+    public string DiagLine =>
+        $"GPU [{Index}] {DisplayLabel} · LUID {LuidHigh:X8}:{LuidLow:X8} · 输出 {OutputCount}";
+}
+
 public sealed class DeviceRegistryFile
 {
     public int SchemaVersion { get; set; } = 1;
     public string HostGpuName { get; set; } = "";
+    public string PreferredGpuName { get; set; } = "";
     public double HostMaxEncodeEqMPix { get; set; } // 0 = not benchmarked yet
     public bool AutoStartElevated { get; set; }
     public bool AutoStartHeadless { get; set; }
@@ -120,6 +148,7 @@ public sealed class HostEnvironmentInfo
     public bool CoreDllAvailable { get; set; }
     public string CoreDllStatus { get; set; } = "";
     public string PrimaryGpuName { get; set; } = "";
+    public List<GpuAdapterItem> GpuAdapters { get; set; } = [];
     public List<string> Displays { get; set; } = [];
     public bool SunshinePresent { get; set; }
     public bool SunshineOpenable { get; set; }
