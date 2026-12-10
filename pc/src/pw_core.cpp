@@ -1402,40 +1402,61 @@ PW_CORE_API int32_t PW_CALL pw_bench_encode(const PwBenchEncodeConfig *cfg,
         }
     }
 
-    struct BenchTier {
-        const char *id;
+    struct BenchProbeSpec {
+        const char *phase; // "start", "up", "down", "bisect"
+        int step_num;
         int w;
         int h;
         int fps;
         bool chroma444;
+        double eq_mpix;
+        double budget_ms;
     };
-    const BenchTier tiers[] = {
-        {"1080p60_420",  1920, 1080,  60, false},
-        {"1440p120_420", 2560, 1440, 120, false},
-        {"1440p120_444", 2560, 1440, 120, true},
-        {"4k120_444",    3840, 2160, 120, true},
-        {"4k240_444",    3840, 2160, 240, true},
-        {"8k120_444",    7680, 4320, 120, true},
-        {"8k240_444",    7680, 4320, 240, true},
+
+    auto make_probe_spec = [](double target_eq, const char *phase, int step_num) -> BenchProbeSpec {
+        const double clamped_eq = std::clamp(target_eq, 80.0, 16000.0);
+        const bool chroma444 = true;
+        const double chroma_mul = chroma444 ? 1.35 : 1.0;
+        int fps = 120;
+        if (clamped_eq > 10750.0) fps = 360;
+        else if (clamped_eq > 5200.0) fps = 240;
+
+        const double pixels_needed = (clamped_eq * 1e6) / (static_cast<double>(fps) * chroma_mul);
+        const double h_exact = std::sqrt(pixels_needed * 9.0 / 16.0);
+        const double w_exact = h_exact * 16.0 / 9.0;
+
+        int w = static_cast<int>(std::lround(w_exact / 8.0)) * 8;
+        int h = static_cast<int>(std::lround(h_exact / 8.0)) * 8;
+        w = std::clamp(w, 320, 7680);
+        h = std::clamp(h, 184, 4320);
+
+        const double actual_eq = (static_cast<double>(w) * h * fps / 1e6) * chroma_mul;
+        return BenchProbeSpec{
+            phase,
+            step_num,
+            w,
+            h,
+            fps,
+            chroma444,
+            actual_eq,
+            1000.0 / static_cast<double>(fps)
+        };
     };
 
     const bool force_cpu = (cfg->force_cpu_upload != 0);
     const bool force_linear = (cfg->force_linear != 0);
     const bool use_hdr = (cfg->hdr_mode > 0);
     const int warmup_frames = 3;
-    const int measure_frames = 24;
+    const int measure_frames = 16;
     double max_eq_mpix = 0.0;
     bool cancelled = false;
 
-    for (const auto &tier : tiers) {
+    auto run_probe = [&](const BenchProbeSpec &spec, bool &passed_out) -> bool {
+        passed_out = false;
         if (cancel_flag && *cancel_flag != 0) {
             cancelled = true;
-            break;
+            return false;
         }
-
-        const double budget_ms = 1000.0 / static_cast<double>(tier.fps);
-        const double eq_mpix = (static_cast<double>(tier.w) * tier.h * tier.fps / 1e6) *
-                               (tier.chroma444 ? 1.35 : 1.0);
 
         bool ok = false;
         double avg_ms = 0.0;
@@ -1444,13 +1465,13 @@ PW_CORE_API int32_t PW_CALL pw_bench_encode(const PwBenchEncodeConfig *cfg,
         usbdisplay::DesktopCapture cap;
         usbdisplay::PyroEncoder enc;
 
-        if (cap.init_test_pattern_on_adapter(bench_luid, tier.w, tier.h, !force_cpu, use_hdr, err) &&
+        if (cap.init_test_pattern_on_adapter(bench_luid, spec.w, spec.h, !force_cpu, use_hdr, err) &&
             enc.init(cap.adapter_luid(),
                      cap.source_width(),
                      cap.source_height(),
-                     tier.w,
-                     tier.h,
-                     tier.chroma444,
+                     spec.w,
+                     spec.h,
+                     spec.chroma444,
                      use_hdr,
                      cap.is_hdr_fp16(),
                      force_linear,
@@ -1459,12 +1480,12 @@ PW_CORE_API int32_t PW_CALL pw_bench_encode(const PwBenchEncodeConfig *cfg,
                      err)) {
             bool cpu_ready = true;
             if (!enc.using_gpu_interop()) {
-                cpu_ready = cap.init_cpu_yuv_pipeline(tier.w, tier.h, tier.chroma444, err);
+                cpu_ready = cap.init_cpu_yuv_pipeline(spec.w, spec.h, spec.chroma444, err);
             }
 
             if (cpu_ready) {
-                double pixels = static_cast<double>(tier.w) * tier.h;
-                double bpp = tier.chroma444 ? 0.90 : 0.60;
+                const double pixels = static_cast<double>(spec.w) * spec.h;
+                const double bpp = spec.chroma444 ? 0.90 : 0.60;
                 size_t budget_bytes = static_cast<size_t>((pixels * bpp) / 8.0);
                 budget_bytes = std::clamp<size_t>(budget_bytes, 48 * 1024, 8 * 1024 * 1024);
                 budget_bytes = (budget_bytes + 4095u) & ~size_t(4095u);
@@ -1473,6 +1494,7 @@ PW_CORE_API int32_t PW_CALL pw_bench_encode(const PwBenchEncodeConfig *cfg,
                 usbdisplay::EncodedFrame encoded{};
                 bool failed = false;
                 double total_ms = 0.0;
+                int measured = 0;
 
                 for (int f = 0; f < warmup_frames + measure_frames; f++) {
                     if (cancel_flag && *cancel_flag != 0) {
@@ -1502,36 +1524,111 @@ PW_CORE_API int32_t PW_CALL pw_bench_encode(const PwBenchEncodeConfig *cfg,
                     }
                     if (f >= warmup_frames) {
                         total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        measured++;
+                        // Fast-fail if clearly over budget (>1.8x) after 4 measured frames.
+                        if (measured == 4 && (total_ms / 4.0) > spec.budget_ms * 1.8) {
+                            break;
+                        }
                     }
                 }
 
-                if (!failed) {
-                    avg_ms = total_ms / static_cast<double>(measure_frames);
+                if (!failed && measured > 0) {
+                    avg_ms = total_ms / static_cast<double>(measured);
                     ok = true;
                 }
             }
         }
 
-        if (cancelled) break;
+        if (cancelled) return false;
 
-        const bool passed = ok && (avg_ms <= budget_ms * 0.85);
-        if (passed && eq_mpix > max_eq_mpix) {
-            max_eq_mpix = eq_mpix;
+        const bool passed = ok && (avg_ms <= spec.budget_ms * 0.85);
+        passed_out = passed;
+        if (passed && spec.eq_mpix > max_eq_mpix) {
+            max_eq_mpix = spec.eq_mpix;
         }
 
         if (on_tier) {
             PwBenchTierResult res{};
             res.struct_size = sizeof(PwBenchTierResult);
-            res.width = tier.w;
-            res.height = tier.h;
-            res.fps = tier.fps;
-            res.chroma444 = tier.chroma444 ? 1u : 0u;
+            res.width = spec.w;
+            res.height = spec.h;
+            res.fps = spec.fps;
+            res.chroma444 = spec.chroma444 ? 1u : 0u;
             res.passed = passed ? 1u : 0u;
             res.avg_ms = avg_ms;
-            res.budget_ms = budget_ms;
-            res.eq_mpix = eq_mpix;
-            copy_utf8_trunc(res.id_utf8, sizeof(res.id_utf8), tier.id);
+            res.budget_ms = spec.budget_ms;
+            res.eq_mpix = spec.eq_mpix;
+            char id_buf[32];
+            std::snprintf(id_buf, sizeof(id_buf), "%s_%d", spec.phase, spec.step_num);
+            copy_utf8_trunc(res.id_utf8, sizeof(res.id_utf8), id_buf);
             on_tier(&res, user_data);
+        }
+        return true;
+    };
+
+    // Adaptive GPU benchmark: start at 500 EQ-MPix/s, double upward (or halve downward)
+    // to bracket the hardware limit, then bisect until precision <= 100 EQ-MPix/s.
+    constexpr double kStartEq = 500.0;
+    constexpr double kMinEq = 100.0;
+    constexpr double kMaxEq = 16000.0;
+    constexpr double kToleranceEq = 100.0;
+
+    int step = 0;
+    double lo_pass = 0.0;
+    double hi_fail = 0.0;
+
+    bool start_passed = false;
+    auto start_spec = make_probe_spec(kStartEq, "start", ++step);
+    if (run_probe(start_spec, start_passed)) {
+        if (start_passed) {
+            lo_pass = start_spec.eq_mpix;
+            double next_eq = kStartEq * 2.0;
+            while (!cancelled && next_eq <= kMaxEq + 1.0) {
+                auto spec = make_probe_spec(next_eq, "up", ++step);
+                bool passed = false;
+                if (!run_probe(spec, passed)) break;
+                if (passed) {
+                    lo_pass = std::max(lo_pass, spec.eq_mpix);
+                    if (next_eq >= kMaxEq) break;
+                    next_eq = std::min(kMaxEq, next_eq * 2.0);
+                } else {
+                    hi_fail = spec.eq_mpix;
+                    break;
+                }
+            }
+        } else {
+            hi_fail = start_spec.eq_mpix;
+            double next_eq = kStartEq * 0.5;
+            while (!cancelled && next_eq >= kMinEq - 1.0) {
+                auto spec = make_probe_spec(next_eq, "down", ++step);
+                bool passed = false;
+                if (!run_probe(spec, passed)) break;
+                if (passed) {
+                    lo_pass = spec.eq_mpix;
+                    break;
+                } else {
+                    hi_fail = std::min(hi_fail, spec.eq_mpix);
+                    if (next_eq <= kMinEq) break;
+                    next_eq = std::max(kMinEq, next_eq * 0.5);
+                }
+            }
+        }
+
+        // Binary search between [lo_pass, hi_fail] until interval <= 100 EQ-MPix/s.
+        while (!cancelled && lo_pass > 0.0 && hi_fail > lo_pass && (hi_fail - lo_pass) > kToleranceEq && step < 18) {
+            double mid_eq = (lo_pass + hi_fail) * 0.5;
+            if (mid_eq <= lo_pass + 20.0 || mid_eq >= hi_fail - 20.0) break;
+
+            auto spec = make_probe_spec(mid_eq, "bisect", ++step);
+            if (spec.eq_mpix <= lo_pass + 10.0 || spec.eq_mpix >= hi_fail - 10.0) break;
+
+            bool passed = false;
+            if (!run_probe(spec, passed)) break;
+            if (passed) {
+                lo_pass = std::max(lo_pass, spec.eq_mpix);
+            } else {
+                hi_fail = std::min(hi_fail, spec.eq_mpix);
+            }
         }
     }
 

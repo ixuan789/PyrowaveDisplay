@@ -150,4 +150,14 @@ public static class PerformanceModel
         if (eqMPix >= 248)  return "约 1080p 120 Hz";
         return "约 1080p 60 Hz";
     }
+
+    public static string FormatTheoreticalFps(double eqMPix)
+    {
+        if (eqMPix <= 0) return "";
+        int fps1080 = (int)Math.Round(eqMPix / (1920.0 * 1080.0 / 1_000_000.0));
+        int fps1440 = (int)Math.Round(eqMPix / (2560.0 * 1440.0 / 1_000_000.0));
+        int fps4k = (int)Math.Round(eqMPix / (3840.0 * 2160.0 / 1_000_000.0));
+        int fps8k = (int)Math.Round(eqMPix / (7680.0 * 4320.0 / 1_000_000.0));
+        return $"1080p {fps1080} fps · 1440p {fps1440} fps · 4K {fps4k} fps · 8K {fps8k} fps";
+    }
 }

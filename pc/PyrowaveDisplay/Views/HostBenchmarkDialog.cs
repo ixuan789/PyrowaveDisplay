@@ -120,17 +120,6 @@ internal static class HostBenchmarkDialog
         double measuredEqMPix = registry.HostMaxEncodeEqMPix;
         BenchState? activeState = null;
 
-        var tiers = new (string Id, string Name, int W, int H, int Fps, bool C444)[]
-        {
-            ("1080p60_420",  "1080p · 60 Hz · 4:2:0",  1920, 1080,  60, false),
-            ("1440p120_420", "1440p · 120 Hz · 4:2:0", 2560, 1440, 120, false),
-            ("1440p120_444", "1440p · 120 Hz · 4:4:4", 2560, 1440, 120, true),
-            ("4k120_444",    "4K · 120 Hz · 4:4:4",    3840, 2160, 120, true),
-            ("4k240_444",    "4K · 240 Hz · 4:4:4",    3840, 2160, 240, true),
-            ("8k120_444",    "8K · 120 Hz · 4:4:4",    7680, 4320, 120, true),
-            ("8k240_444",    "8K · 240 Hz · 4:4:4",    7680, 4320, 240, true)
-        };
-
         var headerGrid = new Grid
         {
             ColumnDefinitions =
@@ -142,7 +131,7 @@ internal static class HostBenchmarkDialog
         var gpuStack = new StackPanel { Spacing = 2 };
         var gpuTitleText = new TextBlock { Text = gpuName, FontSize = 15, FontWeight = FontWeights.SemiBold };
         gpuStack.Children.Add(gpuTitleText);
-        gpuStack.Children.Add(new TextBlock { Text = "Vulkan PyroWave 阶梯编码压力测试（最高 8K 240 Hz）", FontSize = 12, Opacity = 0.65 });
+        gpuStack.Children.Add(new TextBlock { Text = "Vulkan PyroWave 自适应跑分（500 EQ 起步倍增 + 二分收敛，精度 ≤ 100 EQ）", FontSize = 12, Opacity = 0.65 });
         Grid.SetColumn(gpuStack, 0);
 
         ComboBox? gpuPicker = null;
@@ -183,20 +172,32 @@ internal static class HostBenchmarkDialog
         headerGrid.Children.Add(startBtn);
 
         var rowsStack = new StackPanel { Spacing = 4 };
-        var rowUis = new List<BenchmarkRowUI>();
-        void ResetTierRows()
+        var rowsScroll = new ScrollViewer
+        {
+            MaxHeight = 280,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Content = rowsStack
+        };
+        void ShowIdlePreview()
         {
             rowsStack.Children.Clear();
-            rowUis.Clear();
-            foreach (var t in tiers)
-            {
-                double eq = (t.W * (double)t.H * t.Fps / 1_000_000.0) * (t.C444 ? 1.35 : 1.0);
-                var ui = new BenchmarkRowUI(t.Name, $"目标压力 {eq:0} EQ-MPix/s · 帧预算 {1000.0 / t.Fps:0.0} ms");
-                rowUis.Add(ui);
-                rowsStack.Children.Add(ui.Root);
-            }
+            var preview = new BenchmarkRowUI(
+                "500 EQ-MPix/s · 起始探测",
+                "通过则倍增压力，超时后二分回退收敛，误差控制在 100 EQ 内");
+            rowsStack.Children.Add(preview.Root);
         }
-        ResetTierRows();
+        ShowIdlePreview();
+
+        static string FormatPhaseLabel(string id)
+        {
+            if (id.StartsWith("start", StringComparison.OrdinalIgnoreCase)) return "起始探测";
+            if (id.StartsWith("up", StringComparison.OrdinalIgnoreCase)) return "倍增探测";
+            if (id.StartsWith("down", StringComparison.OrdinalIgnoreCase)) return "回退探测";
+            if (id.StartsWith("bisect", StringComparison.OrdinalIgnoreCase)) return "二分收敛";
+            return "编码探测";
+        }
 
         var resultTitle = new TextBlock
         {
@@ -206,7 +207,9 @@ internal static class HostBenchmarkDialog
         };
         var resultSub = new TextBlock
         {
-            Text = measuredEqMPix > 0 ? $"等效上限：{PerformanceModel.FormatTierEquivalent(measuredEqMPix)}" : "点击右上角「开始检测」评估显卡编码上限",
+            Text = measuredEqMPix > 0
+                ? $"理论帧数（4:2:0）：{PerformanceModel.FormatTheoreticalFps(measuredEqMPix)}"
+                : "点击右上角「开始检测」开始显卡自适应跑分",
             FontSize = 12,
             Opacity = 0.68,
             TextWrapping = TextWrapping.Wrap
@@ -226,7 +229,7 @@ internal static class HostBenchmarkDialog
         var body = new StackPanel { Spacing = 12, Width = 480 };
         body.Children.Add(headerGrid);
         if (gpuPicker is not null) body.Children.Add(gpuPicker);
-        body.Children.Add(rowsStack);
+        body.Children.Add(rowsScroll);
         body.Children.Add(resultCard);
 
         var dialog = new ContentDialog
@@ -263,56 +266,51 @@ internal static class HostBenchmarkDialog
             startBtn.IsEnabled = false;
             if (gpuPicker is not null) gpuPicker.IsEnabled = false;
             dialog.IsPrimaryButtonEnabled = false;
-            ResetTierRows();
-            if (rowUis.Count > 0) rowUis[0].SetRunning();
-            resultTitle.Text = "正在运行 Vulkan 编码测试...";
-            resultSub.Text = $"测试显卡：{gpuName} · 依次评估 7 档分辨率与帧率压力，请稍候";
-            log($"[本机编码检测] 开始测试显卡: {gpuName}{(selectedGpu is not null ? $" (LUID {selectedGpu.LuidHigh:X8}:{selectedGpu.LuidLow:X8})" : "")}");
+            rowsStack.Children.Clear();
+            var pendingRow = new BenchmarkRowUI("正在探测下一档压力...", "Vulkan 实时编码采样中");
+            pendingRow.SetRunning();
+            rowsStack.Children.Add(pendingRow.Root);
+            resultTitle.Text = "正在运行自适应跑分...";
+            resultSub.Text = $"测试显卡：{gpuName} · 500 EQ 起步倍增 + 二分收敛（精度 ≤ 100 EQ）";
+            log($"[本机编码跑分] 开始测试显卡: {gpuName}{(selectedGpu is not null ? $" (LUID {selectedGpu.LuidHigh:X8}:{selectedGpu.LuidLow:X8})" : "")}");
 
             double bestEq = 0;
+            int stepCount = 0;
             BenchState? state = null;
             state = new BenchState(dispatcher, snap =>
             {
                 if (Volatile.Read(ref state!.CancelFlag) != 0) return;
 
-                int matchIdx = -1;
-                for (int i = 0; i < tiers.Length; i++)
-                {
-                    if (string.Equals(tiers[i].Id, snap.Id, StringComparison.OrdinalIgnoreCase) ||
-                        (tiers[i].W == snap.Width && tiers[i].H == snap.Height && tiers[i].Fps == snap.Fps && tiers[i].C444 == snap.Chroma444))
-                    {
-                        matchIdx = i;
-                        break;
-                    }
-                }
-
-                BenchmarkRowUI targetRow;
-                if (matchIdx >= 0 && matchIdx < rowUis.Count)
-                {
-                    targetRow = rowUis[matchIdx];
-                }
-                else
-                {
-                    targetRow = new BenchmarkRowUI(
-                        $"{snap.Width}×{snap.Height} · {snap.Fps} Hz · {(snap.Chroma444 ? "4:4:4" : "4:2:0")}",
-                        $"目标压力 {snap.EqMpix:0} EQ-MPix/s · 帧预算 {snap.BudgetMs:0.0} ms");
-                    rowUis.Add(targetRow);
-                    rowsStack.Children.Add(targetRow.Root);
-                    matchIdx = rowUis.Count - 1;
-                }
+                stepCount++;
+                string phase = FormatPhaseLabel(snap.Id);
+                var rowUi = new BenchmarkRowUI(
+                    $"#{stepCount} · {snap.EqMpix:0} EQ-MPix/s（{phase}）",
+                    $"{snap.Width}×{snap.Height} @ {snap.Fps} Hz {(snap.Chroma444 ? "4:4:4" : "4:2:0")} · 帧预算 {snap.BudgetMs:0.0} ms");
 
                 string summary = snap.AvgMs > 0
-                    ? $"{(snap.Passed ? "通过" : "未通过")} · {snap.AvgMs:0.0} / {snap.BudgetMs:0.0} ms"
+                    ? $"{(snap.Passed ? "通过" : "超时")} · {snap.AvgMs:0.0} / {snap.BudgetMs:0.0} ms"
                     : (snap.Passed ? "通过" : "超出显卡限制");
-                targetRow.SetDone(snap.Passed, summary);
+                rowUi.SetDone(snap.Passed, summary);
 
-                if (snap.Passed && snap.EqMpix > bestEq) bestEq = snap.EqMpix;
-                if (matchIdx + 1 < rowUis.Count) rowUis[matchIdx + 1].SetRunning();
+                int insertIdx = Math.Max(0, rowsStack.Children.Count - 1);
+                rowsStack.Children.Insert(insertIdx, rowUi.Root);
+                rowsScroll.UpdateLayout();
+                rowsScroll.ChangeView(null, rowsScroll.ScrollableHeight, null, disableAnimation: true);
+
+                if (snap.Passed && snap.EqMpix > bestEq)
+                {
+                    bestEq = snap.EqMpix;
+                    resultTitle.Text = $"当前通过 {bestEq:0} EQ-MPix/s";
+                    resultSub.Text = $"测试显卡：{gpuName} · 正在继续收敛显卡极限...";
+                }
+                log($"[本机编码跑分] #{stepCount} {phase}: {snap.EqMpix:0} EQ ({snap.Width}x{snap.Height}@{snap.Fps}Hz) -> {summary}");
             });
             activeState = state;
 
             var gpuSnapshot = selectedGpu;
             var (rc, doneEq, errDetail) = await Task.Run(() => RunEncodeBenchNative(state, gpuSnapshot));
+
+            rowsStack.Children.Remove(pendingRow.Root);
 
             if (Volatile.Read(ref state.CancelFlag) != 0)
             {
@@ -325,8 +323,9 @@ internal static class HostBenchmarkDialog
             {
                 measuredEqMPix = Math.Round(finalEq);
                 resultTitle.Text = $"{measuredEqMPix:0} EQ-MPix/s";
-                resultSub.Text = $"等效上限：{PerformanceModel.FormatTierEquivalent(measuredEqMPix)}";
+                resultSub.Text = $"理论帧数（4:2:0）：{PerformanceModel.FormatTheoreticalFps(measuredEqMPix)}";
                 dialog.IsPrimaryButtonEnabled = true;
+                log($"[本机编码跑分] 完成：{gpuName} 最终得分 {measuredEqMPix:0} EQ-MPix/s（{PerformanceModel.FormatTheoreticalFps(measuredEqMPix)}，共 {stepCount} 轮）");
             }
             else
             {

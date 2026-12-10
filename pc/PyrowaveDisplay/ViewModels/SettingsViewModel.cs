@@ -121,8 +121,8 @@ internal sealed class SettingsViewModel : ObservableObject
     public string HostEncodeButtonText => _registry.HostMaxEncodeEqMPix > 0 ? "重新检测" : "开始检测";
 
     public string HostEncodeSummary => _registry.HostMaxEncodeEqMPix > 0
-        ? $"{_registry.HostGpuName} · {_registry.HostMaxEncodeEqMPix:0} EQ-MPix/s（{PerformanceModel.FormatTierEquivalent(_registry.HostMaxEncodeEqMPix)}）"
-        : "测试本机显卡极限编码能力（最高 8K 240 Hz）";
+        ? $"{_registry.HostGpuName} · {_registry.HostMaxEncodeEqMPix:0} EQ-MPix/s（{PerformanceModel.FormatTheoreticalFps(_registry.HostMaxEncodeEqMPix)}）"
+        : "自适应测试本机显卡 PyroWave 编码跑分（500 EQ 起步，误差 ≤ 100 EQ）";
 
     public string DiagnosticsTopology
     {
