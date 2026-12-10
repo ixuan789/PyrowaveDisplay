@@ -67,7 +67,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean appliedWindowHdr;
     private int appliedWindowGamut;
     private int requestedGamut = 1;
-    private volatile int requestedAudioBufferMs = 45;
+    private volatile int requestedAudioBufferMs = 100;
 
     private boolean vulkanProbed;
     private String vulkanInfo = "Vulkan: 探测中...";

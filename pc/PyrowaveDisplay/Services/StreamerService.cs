@@ -26,7 +26,7 @@ internal sealed class StreamLaunchOptions
     public int OrientationMode { get; init; }
     public byte InputMask { get; init; } = 15;
     public bool EnableAudio { get; init; } = true;
-    public ushort AudioBufferMs { get; init; } = 45;
+    public ushort AudioBufferMs { get; init; } = 100;
     public string? AudioDevice { get; init; }
     public bool TestPattern { get; init; }
     public bool HasGpuLuid { get; init; }
@@ -277,7 +277,7 @@ internal sealed class StreamerService : IDisposable
             if (_sessionHandle == 0) return false;
             int rc = PyrowaveCoreNative.pw_session_set_audio_buffer_ms(
                 _sessionHandle,
-                (ushort)Math.Clamp(bufferMs, (ushort)15, (ushort)300));
+                (ushort)Math.Clamp(bufferMs, (ushort)15, (ushort)200));
             return rc == (int)PwErrorCode.Ok;
         }
     }

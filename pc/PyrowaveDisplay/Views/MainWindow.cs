@@ -230,6 +230,14 @@ internal sealed class MainWindow : Window
         navContentHost.Children.Add(_bannerHost);
         navContentHost.Children.Add(_contentScroll);
 
+        var wirelessFooterItem = new NavigationViewItem
+        {
+            Tag = "__wireless__",
+            Content = "无线连接",
+            Icon = new FontIcon { FontFamily = new FontFamily("Segoe Fluent Icons"), Glyph = "\uE701", FontSize = 16 },
+            SelectsOnInvoked = false
+        };
+
         var refreshFooterItem = new NavigationViewItem
         {
             Tag = "__refresh__",
@@ -249,13 +257,19 @@ internal sealed class MainWindow : Window
             OpenPaneLength = 224,
             Content = navContentHost
         };
+        _nav.FooterMenuItems.Add(wirelessFooterItem);
         _nav.FooterMenuItems.Add(refreshFooterItem);
 
-        _nav.ItemInvoked += (_, e) =>
+        _nav.ItemInvoked += async (_, e) =>
         {
             if (e.IsSettingsInvoked)
             {
                 if (!_isSettingsPageOpen) ShowSettingsPage();
+                return;
+            }
+            if (e.InvokedItemContainer is NavigationViewItem { Tag: "__wireless__" })
+            {
+                await ShowWirelessConnectDialogAsync();
                 return;
             }
             if (e.InvokedItemContainer is NavigationViewItem { Tag: "__refresh__" })
@@ -407,6 +421,24 @@ internal sealed class MainWindow : Window
         {
             SyncDriverBanners();
         }
+    }
+
+    private async Task ShowWirelessConnectDialogAsync()
+    {
+        if (_isClosed || _rootGrid.XamlRoot is null) return;
+        var usbDevices = _vm.ConnectedDevices
+            .Where(d => !d.IsWireless)
+            .Select(d => d.Model)
+            .ToList();
+        try
+        {
+            bool connected = await WirelessConnectDialog.ShowAsync(_rootGrid.XamlRoot, usbDevices, _vm.Settings.AppendLog);
+            if (connected && !_isClosed)
+            {
+                await _vm.RefreshAllAsync(isStartup: false);
+            }
+        }
+        catch { }
     }
 
     private async Task ShowUpdateDialogAsync(UpdateCheckResult update)
@@ -621,7 +653,7 @@ internal sealed class MainWindow : Window
 
         var body = new TextBlock
         {
-            Text = $"检测到设备「{dev.ShortTitle}」尚未安装 Pyrowave Android 接收端客户端，直接连接将无法建立画面传输。\n\n你可以立即通过 USB (ADB) 一键推送安装客户端并继续投屏，或打开「新设备向导」完成安装与性能测试。",
+            Text = $"检测到设备「{dev.ShortTitle}」尚未安装 Pyrowave Android 接收端客户端，直接连接将无法建立画面传输。\n\n你可以立即通过 ADB 一键推送安装客户端并继续投屏，或打开「配置向导」完成安装与链路/性能测试。",
             TextWrapping = TextWrapping.Wrap,
             MaxWidth = 420
         };
@@ -632,7 +664,7 @@ internal sealed class MainWindow : Window
             Title = "设备尚未安装客户端",
             Content = body,
             PrimaryButtonText = "一键安装并连接",
-            SecondaryButtonText = "打开新设备向导",
+            SecondaryButtonText = "打开配置向导",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary
         };
@@ -745,15 +777,16 @@ internal sealed class MainWindow : Window
             _nav.MenuItems.Add(new NavigationViewItemHeader { Content = header });
             foreach (var d in group)
             {
+                string navTitle = d.IsWireless ? $"{d.ShortTitle} (无线)" : d.ShortTitle;
                 var item = new NavigationViewItem
                 {
                     Tag = d.Serial,
-                    Content = d.ShortTitle,
+                    Content = navTitle,
                     Icon = CreateDeviceIcon(d, 16),
                     InfoBadge = CreateStatusBadge(d.IsConnected, d.IsStreaming),
                     Opacity = offlineStyle ? 0.68 : 1.0
                 };
-                ToolTipService.SetToolTip(item, offlineStyle ? $"{d.ShortTitle} (未连接)" : d.ShortTitle);
+                ToolTipService.SetToolTip(item, offlineStyle ? $"{navTitle} (未连接)" : $"{navTitle} · {d.LinkSpeedSummary}");
 
                 PropertyChangedEventHandler handler = (_, e) =>
                 {
@@ -761,10 +794,11 @@ internal sealed class MainWindow : Window
                     {
                         item.InfoBadge = CreateStatusBadge(d.IsConnected, d.IsStreaming);
                     }
-                    else if (e.PropertyName == nameof(DeviceViewModel.ShortTitle))
+                    else if (e.PropertyName is nameof(DeviceViewModel.ShortTitle) or nameof(DeviceViewModel.LinkSpeedSummary))
                     {
-                        item.Content = d.ShortTitle;
-                        ToolTipService.SetToolTip(item, d.IsConnected ? d.ShortTitle : $"{d.ShortTitle} (未连接)");
+                        string t = d.IsWireless ? $"{d.ShortTitle} (无线)" : d.ShortTitle;
+                        item.Content = t;
+                        ToolTipService.SetToolTip(item, d.IsConnected ? $"{t} · {d.LinkSpeedSummary}" : $"{t} (未连接)");
                     }
                 };
                 d.PropertyChanged += handler;
@@ -826,16 +860,22 @@ internal sealed class MainWindow : Window
     {
         DetachCurrentPage();
         var root = CreatePageRoot("设备", out var page);
+        var wirelessBtn = new Button { Content = "无线连接" };
+        wirelessBtn.Click += async (_, _) => await ShowWirelessConnectDialogAsync();
         var refreshBtn = new Button { Content = "重新扫描" };
         AppTheme.ApplyAccentButton(refreshBtn);
         var unbindRefresh = BindCommand(refreshBtn, _vm.RefreshCommand);
         _detachPageBindings = unbindRefresh;
 
+        var actionRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        actionRow.Children.Add(wirelessBtn);
+        actionRow.Children.Add(refreshBtn);
+
         page.Children.Add(AppTheme.CreateSettingsCard(
             Symbol.CellPhone,
             "未检测到设备",
-            "通过 USB 连接 Android 设备并开启 USB 调试后点击重新扫描",
-            refreshBtn));
+            "通过 USB 调试连接 Android 设备，或点击「无线连接」通过无线 ADB 接入",
+            actionRow));
         _contentScroll.Content = root;
     }
 
@@ -1125,12 +1165,12 @@ internal sealed class MainWindow : Window
         wizardBtn.Click += async (_, _) =>
         {
             if (_rootGrid.XamlRoot is null) return;
-            bool saved = await NewDeviceWizardDialog.ShowAsync(_rootGrid.XamlRoot, dev.Model, _vm.Registry, _vm.Settings.AppendLog);
+            bool saved = await NewDeviceWizardDialog.ShowAsync(_rootGrid.XamlRoot, dev.Model, _vm.Registry, _vm.Settings.AppendLog, _vm.Settings.SelectedGpuAdapter);
             _vm.OnWizardCompleted(dev, saved);
         };
 
         var perfCard = AppTheme.CreateSettingsCard(
-            Symbol.FourBars, "可行性与设备向导", dev.FeasibilitySummary, wizardBtn,
+            Symbol.FourBars, "可行性与配置向导", dev.FeasibilitySummary, wizardBtn,
             out var perfTextStack, out var perfSummaryDesc);
 
         var feasibilityText = new TextBlock
@@ -1161,7 +1201,7 @@ internal sealed class MainWindow : Window
         page.Children.Add(AppTheme.CreateSettingsCard(
             Symbol.Play,
             "连接后自动投屏",
-            "检测到此设备接入 USB 时自动启动客户端并开始投屏",
+            "检测到此设备上线（USB 或无线 ADB）时自动启动客户端并开始投屏",
             autoConnectToggle));
 
         // Advanced Expander
@@ -1215,7 +1255,7 @@ internal sealed class MainWindow : Window
             AppTheme.CreateExpanderRow("伽马", "标准传递函数或 Gamma 2.2 暗部阴影校正（实时生效）", gammaCombo),
             AppTheme.CreateExpanderRow("虚拟屏驱动", dev.VddBackendDescription, vddCombo),
             AppTheme.CreateExpanderRow("帧队列", "高刷新率建议 2 帧，60 Hz 建议 1 帧", inFlightCombo),
-            AppTheme.CreateExpanderRow("音频缓冲", "8 档可调：档位越高越抗 USB 满载断音，档位越低延迟越小（实时生效）", audioBufCombo),
+            AppTheme.CreateExpanderRow("音频缓冲", "8 档可调：档位越高越抗链路抖动与满载断音，档位越低延迟越小（实时生效）", audioBufCombo),
             AppTheme.CreateExpanderRow("屏幕方向", "自动跟随设备传感器，或强制锁定四个方向之一（实时生效）", orientCombo),
             AppTheme.CreateExpanderRow("显示名称", "注册到 Windows 显示设置中的设备名称", nameRow),
             AppTheme.CreateExpanderRow("校准画面", "输出彩条与灰阶测试画面", testBtn),

@@ -290,9 +290,9 @@ bool EvdevGrabber::start(const std::wstring &adb_exe,
     stdin_write_ = stdin_write;
     launched_remote_ = true;
 
-    // Wait up to 2000ms for the first handshake line ("OK grabbed=N" or "FALLBACK reason=...").
+    // Wait up to 3500ms for the first handshake line (extra headroom for Wireless ADB).
     std::string buf;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
     size_t nl_pos = std::string::npos;
 
     while (std::chrono::steady_clock::now() < deadline) {

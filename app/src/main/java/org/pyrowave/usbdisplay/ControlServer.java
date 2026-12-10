@@ -37,12 +37,19 @@ final class ControlServer implements Runnable {
     private static final int MSG_SET_EXCLUSIVE_MODE = 0x04;
     private static final int MSG_SET_COLOR_CONFIG = 0x05;
     private static final int MSG_SET_AUDIO_BUFFER = 0x06;
+    private static final int MSG_LINK_BENCH_CTRL = 0x07;
+    private static final int MSG_LINK_BENCH_DATA = 0x08;
 
     // Android -> PC
     private static final int MSG_TELEMETRY = 0x81;
     private static final int MSG_INPUT_EVENT = 0x82;
     private static final int MSG_DECODE_BENCH_RESULT = 0x83;
     private static final int MSG_RECONNECT_REQUEST = 0x84;
+    private static final int MSG_LINK_BENCH_RESULT = 0x85;
+
+    private static final int LINK_BENCH_PHASE_PING = 0;
+    private static final int LINK_BENCH_PHASE_MARK = 1;
+    private static final int LINK_BENCH_PHASE_END = 2;
 
     static final int INPUT_TOUCH = 0x01;
     static final int INPUT_STYLUS = 0x02;
@@ -142,6 +149,11 @@ final class ControlServer implements Runnable {
         enqueueDropOldest(buildFrame(MSG_INPUT_EVENT, payload, 0, payload.length));
     }
 
+    void sendReliableInputEvent(byte[] payload) {
+        if (payload == null || payload.length == 0 || activeQueue == null) return;
+        enqueueReliable(buildFrame(MSG_INPUT_EVENT, payload, 0, payload.length));
+    }
+
     boolean sendReconnectRequest() {
         if (activeQueue == null || stopped) return false;
         enqueueDropOldest(buildFrame(MSG_RECONNECT_REQUEST, new byte[0], 0, 0));
@@ -184,14 +196,22 @@ final class ControlServer implements Runnable {
 
     private void serve(Socket peer) throws IOException {
         peer.setTcpNoDelay(true);
+        try {
+            peer.setReceiveBufferSize(1024 * 1024);
+        } catch (IOException ignored) {}
         peer.setSoTimeout(IO_TIMEOUT_MS);
-        DataInputStream in = new DataInputStream(new BufferedInputStream(peer.getInputStream(), 65536));
+        DataInputStream in = new DataInputStream(new BufferedInputStream(peer.getInputStream(), 262144));
         OutputStream out = peer.getOutputStream();
 
         if (in.readInt() != MAGIC_PWC1) {
             throw new IOException("控制头应为 PWC1");
         }
         Log.i(TAG, "ControlServer client connected (PWC1)");
+
+        final byte[] benchDrainBuf = new byte[65536];
+        long linkBenchStartNs = 0L;
+        long linkBenchBytes = 0L;
+        boolean linkBenchCounting = false;
 
         final ArrayBlockingQueue<byte[]> sendQueue = new ArrayBlockingQueue<>(SEND_QUEUE_CAPACITY);
         final byte[] stopSentinel = new byte[0];
@@ -231,9 +251,43 @@ final class ControlServer implements Runnable {
                 if (payloadLen < 0 || payloadLen > Wire.FRAME_LIMIT) {
                     throw new IOException("PWC1 消息长度无效: " + payloadLen);
                 }
+                if (msgType == MSG_LINK_BENCH_DATA) {
+                    // Zero-allocation wire drain for multi-gigabit ADB link throughput measurement.
+                    int remaining = payloadLen;
+                    while (remaining > 0) {
+                        int chunk = Math.min(remaining, benchDrainBuf.length);
+                        in.readFully(benchDrainBuf, 0, chunk);
+                        remaining -= chunk;
+                    }
+                    if (linkBenchCounting) {
+                        linkBenchBytes += 5L + payloadLen;
+                    }
+                    continue;
+                }
                 byte[] payload = new byte[payloadLen];
                 if (payloadLen > 0) {
                     in.readFully(payload);
+                }
+                if (msgType == MSG_LINK_BENCH_CTRL) {
+                    int phase = payload.length >= 1 ? (payload[0] & 0xFF) : LINK_BENCH_PHASE_PING;
+                    if (phase == LINK_BENCH_PHASE_PING) {
+                        linkBenchCounting = false;
+                        linkBenchBytes = 0L;
+                        linkBenchStartNs = 0L;
+                        sendLinkBenchResult(LINK_BENCH_PHASE_PING, 0L, 0L);
+                    } else if (phase == LINK_BENCH_PHASE_MARK) {
+                        linkBenchBytes = 0L;
+                        linkBenchStartNs = System.nanoTime();
+                        linkBenchCounting = true;
+                    } else if (phase == LINK_BENCH_PHASE_END) {
+                        long elapsedUs = linkBenchCounting && linkBenchStartNs > 0L
+                                ? Math.max(1L, (System.nanoTime() - linkBenchStartNs) / 1000L)
+                                : 1L;
+                        long measuredBytes = linkBenchBytes;
+                        linkBenchCounting = false;
+                        sendLinkBenchResult(LINK_BENCH_PHASE_END, measuredBytes, elapsedUs);
+                    }
+                    continue;
                 }
                 handleMessage(msgType, payload);
             }
@@ -246,6 +300,15 @@ final class ControlServer implements Runnable {
             writer.interrupt();
             try { writer.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }
+    }
+
+    private void sendLinkBenchResult(int phase, long bytesReceived, long elapsedUs) {
+        if (stopped) return;
+        ByteBuffer resp = ByteBuffer.allocate(17).order(ByteOrder.BIG_ENDIAN);
+        resp.put((byte) (phase & 0xFF));
+        resp.putLong(Math.max(0L, bytesReceived));
+        resp.putLong(Math.max(0L, elapsedUs));
+        enqueueReliable(buildFrame(MSG_LINK_BENCH_RESULT, resp.array(), 0, 17));
     }
 
     private void handleMessage(int msgType, byte[] payload) {
@@ -307,7 +370,7 @@ final class ControlServer implements Runnable {
                 }
                 int bufferMs = ((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF);
                 if (bufferMs < 15) bufferMs = 15;
-                if (bufferMs > 300) bufferMs = 300;
+                if (bufferMs > 200) bufferMs = 200;
                 Log.i(TAG, "Updated audioBufferMs=" + bufferMs);
                 if (listener != null) listener.onSetAudioBufferMs(bufferMs);
                 break;

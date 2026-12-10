@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 final class Receiver implements Runnable {
-    static final String WAITING = "等待 USB 连接\n请在电脑上启动发送端";
+    static final String WAITING = "等待主机连接\n请在电脑上通过 USB 或无线 ADB 启动发送端";
     private static final String TAG = "UsbDisplay";
     private static final int SOCKET_RX_BUF_BYTES = 1024 * 1024;
     private static final int STREAM_BUF_BYTES = 262144;

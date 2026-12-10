@@ -197,7 +197,7 @@ internal sealed class PerformanceMonitorPanel
     public PerformanceMonitorPanel()
     {
         _encodeTile = new MetricChartTile("本机编码延迟", "ms", Color.FromArgb(255, 0, 148, 255), 8.0);
-        _linkTile = new MetricChartTile("USB 链路延迟", "ms", Color.FromArgb(255, 16, 185, 129), 10.0);
+        _linkTile = new MetricChartTile("链路延迟", "ms", Color.FromArgb(255, 16, 185, 129), 10.0);
         _decodeTile = new MetricChartTile("设备解码延迟", "ms", Color.FromArgb(255, 168, 85, 247), 8.0);
         _bitrateTile = new MetricChartTile("实时码率", "Mbps", Color.FromArgb(255, 245, 158, 11), 200.0);
 

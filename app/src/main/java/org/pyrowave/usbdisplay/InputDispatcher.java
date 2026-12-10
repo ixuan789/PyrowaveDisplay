@@ -160,7 +160,11 @@ final class InputDispatcher {
         bb.putFloat(clamp01(event.getPressure(pointerIndex)));
         bb.putFloat(tiltX);
         bb.putFloat(tiltY);
-        cs.sendInputEvent(bb.array());
+        if (action == 0 || action == 2 || action == 3 || action == 5) {
+            cs.sendReliableInputEvent(bb.array());
+        } else {
+            cs.sendInputEvent(bb.array());
+        }
     }
 
     private void sendMouseEvent(ControlServer cs, int action, int button, float xOrDx, float yOrDy, float scrollV, float scrollH) {
@@ -172,7 +176,11 @@ final class InputDispatcher {
         bb.putFloat(yOrDy);
         bb.putFloat(scrollV);
         bb.putFloat(scrollH);
-        cs.sendInputEvent(bb.array());
+        if (action == MOUSE_ACT_BTN_DOWN || action == MOUSE_ACT_BTN_UP) {
+            cs.sendReliableInputEvent(bb.array());
+        } else {
+            cs.sendInputEvent(bb.array());
+        }
     }
 
     private void syncMouseButtons(ControlServer cs, MotionEvent event, boolean relative) {
@@ -181,6 +189,9 @@ final class InputDispatcher {
         if (diff == 0) return;
         float x = relative ? 0f : normX(event.getX());
         float y = relative ? 0f : normY(event.getY());
+        if (!relative) {
+            sendMouseEvent(cs, MOUSE_ACT_ABS_MOVE, 0, x, y, 0f, 0f);
+        }
         for (int b : ANDROID_MOUSE_BUTTONS) {
             if ((diff & b) != 0) {
                 int act = ((cur & b) != 0) ? MOUSE_ACT_BTN_DOWN : MOUSE_ACT_BTN_UP;
@@ -239,15 +250,29 @@ final class InputDispatcher {
         int actionIdx = event.getActionIndex();
         int toolType = event.getToolType(actionIdx);
 
-        if (isStylusTool(toolType)) {
+        // Find any active stylus pointer even during multi-pointer ACTION_MOVE (palm + stylus).
+        int stylusIdx = isStylusTool(toolType) ? actionIdx : -1;
+        if (stylusIdx < 0) {
+            for (int i = 0; i < event.getPointerCount(); i++) {
+                if (isStylusTool(event.getToolType(i))) {
+                    stylusIdx = i;
+                    break;
+                }
+            }
+        }
+
+        if (stylusIdx >= 0) {
             if ((mask & ControlServer.INPUT_STYLUS) == 0) return false;
             int act;
-            if (actionMasked == MotionEvent.ACTION_DOWN || actionMasked == MotionEvent.ACTION_POINTER_DOWN) act = 0;
-            else if (actionMasked == MotionEvent.ACTION_MOVE) act = 1;
-            else if (actionMasked == MotionEvent.ACTION_UP || actionMasked == MotionEvent.ACTION_POINTER_UP
-                    || actionMasked == MotionEvent.ACTION_CANCEL) act = 2;
-            else return false;
-            sendStylusEvent(cs, event, act, actionIdx);
+            if (actionMasked == MotionEvent.ACTION_DOWN || (actionMasked == MotionEvent.ACTION_POINTER_DOWN && stylusIdx == actionIdx)) {
+                act = 0;
+            } else if (actionMasked == MotionEvent.ACTION_UP || (actionMasked == MotionEvent.ACTION_POINTER_UP && stylusIdx == actionIdx)
+                    || actionMasked == MotionEvent.ACTION_CANCEL) {
+                act = 2;
+            } else {
+                act = 1;
+            }
+            sendStylusEvent(cs, event, act, stylusIdx);
             return true;
         }
 
@@ -259,12 +284,14 @@ final class InputDispatcher {
                 if (event.getButtonState() != lastMouseButtons) {
                     syncMouseButtons(cs, event, false);
                 } else {
+                    sendMouseEvent(cs, MOUSE_ACT_ABS_MOVE, 0, nx, ny, 0f, 0f);
                     sendMouseEvent(cs, MOUSE_ACT_BTN_DOWN, 1, nx, ny, 0f, 0f);
                 }
             } else if (actionMasked == MotionEvent.ACTION_UP || actionMasked == MotionEvent.ACTION_CANCEL) {
                 if (event.getButtonState() != lastMouseButtons) {
                     syncMouseButtons(cs, event, false);
                 } else {
+                    sendMouseEvent(cs, MOUSE_ACT_ABS_MOVE, 0, nx, ny, 0f, 0f);
                     sendMouseEvent(cs, MOUSE_ACT_BTN_UP, 1, nx, ny, 0f, 0f);
                 }
             } else if (actionMasked == MotionEvent.ACTION_MOVE) {
@@ -297,7 +324,11 @@ final class InputDispatcher {
             bb.putFloat(normY(event.getY(i)));
             bb.putFloat(clamp01(event.getPressure(i)));
         }
-        cs.sendInputEvent(bb.array());
+        if (actionMasked == MotionEvent.ACTION_MOVE) {
+            cs.sendInputEvent(bb.array());
+        } else {
+            cs.sendReliableInputEvent(bb.array());
+        }
         return true;
     }
 
@@ -348,8 +379,11 @@ final class InputDispatcher {
             int btn = mapMouseButton(event.getActionButton());
             lastMouseButtons = event.getButtonState();
             if (btn != 0) {
+                float nx = normX(event.getX());
+                float ny = normY(event.getY());
+                sendMouseEvent(cs, MOUSE_ACT_ABS_MOVE, 0, nx, ny, 0f, 0f);
                 int act = (action == MotionEvent.ACTION_BUTTON_PRESS) ? MOUSE_ACT_BTN_DOWN : MOUSE_ACT_BTN_UP;
-                sendMouseEvent(cs, act, btn, normX(event.getX()), normY(event.getY()), 0f, 0f);
+                sendMouseEvent(cs, act, btn, nx, ny, 0f, 0f);
                 return true;
             }
         }
@@ -482,7 +516,7 @@ final class InputDispatcher {
                 bb.putInt(keyCode);
                 bb.putInt(event.getMetaState());
                 bb.putInt(event.getUnicodeChar());
-                cs.sendInputEvent(bb.array());
+                cs.sendReliableInputEvent(bb.array());
                 return true;
             }
         }

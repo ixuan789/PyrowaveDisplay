@@ -254,27 +254,53 @@ AdbResult run_adb(const std::wstring &adb_exe,
 
 namespace {
 bool forward_single_port(const std::wstring &adb_exe,
+                         const std::string &serial,
                          const std::wstring &target,
                          uint16_t port,
                          std::string &error_out,
                          const std::atomic<bool> *cancel_flag) {
     std::wstring port_w = std::to_wstring(port);
-    auto fwd = run_adb(adb_exe, target + L" forward --no-rebind tcp:" + port_w + L" tcp:" + port_w, 8000, cancel_flag);
+    const std::string suffix = " tcp:" + std::to_string(port) + " tcp:" + std::to_string(port);
+
+    // Check if this exact serial already owns the forward (avoids disrupting an active forward).
+    if (!serial.empty()) {
+        auto list_res = run_adb(adb_exe, L"forward --list", 5000, cancel_flag);
+        if (is_cancelled(cancel_flag)) {
+            error_out = "Cancelled";
+            return false;
+        }
+        std::string expected = serial + suffix;
+        std::istringstream iss(list_res.output);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (trim(line) == expected) return true;
+        }
+    }
+
+    // Rebind cleanly so switching between USB <-> Wireless ADB (or another device) never fails with
+    // "cannot rebind existing socket".
+    auto fwd = run_adb(adb_exe, target + L" forward tcp:" + port_w + L" tcp:" + port_w, 8000, cancel_flag);
     if (fwd.ok) return true;
     if (is_cancelled(cancel_flag)) {
         error_out = "Cancelled";
         return false;
     }
 
+    // Fallback check against adb get-serialno in case of transient rebind error.
     auto ser_res = run_adb(adb_exe, target + L" get-serialno", 5000, cancel_flag);
     auto list_res = run_adb(adb_exe, L"forward --list", 5000, cancel_flag);
     std::string dev_serial = trim(ser_res.output);
-    std::string expected = dev_serial + " tcp:" + std::to_string(port) + " tcp:" + std::to_string(port);
+    std::string expected_ser = dev_serial + suffix;
+    std::string expected_raw = serial + suffix;
 
     std::istringstream iss(list_res.output);
     std::string line;
     while (std::getline(iss, line)) {
-        if (trim(line) == expected) return true;
+        std::string trimmed = trim(line);
+        if ((!dev_serial.empty() && trimmed == expected_ser) ||
+            (!serial.empty() && trimmed == expected_raw)) {
+            return true;
+        }
     }
     error_out = "ADB port forward failed on tcp:" + std::to_string(port) + " (" + trim(fwd.output) + ")";
     return false;
@@ -289,10 +315,10 @@ bool forward_adb_port(const std::wstring &adb_exe,
     const std::wstring target = target_prefix(serial);
     auto state = run_adb(adb_exe, target + L" get-state", 5000, cancel_flag);
     if (!state.ok || trim(state.output) != "device") {
-        error_out = "ADB device not ready (" + trim(state.output) + "). Check USB debugging and authorization.";
+        error_out = "ADB device not ready (" + trim(state.output) + "). Check USB/Wireless ADB debugging and authorization.";
         return false;
     }
-    return forward_single_port(adb_exe, target, port, error_out, cancel_flag);
+    return forward_single_port(adb_exe, serial, target, port, error_out, cancel_flag);
 }
 
 bool setup_adb_session(const std::wstring &adb_exe,
@@ -307,20 +333,20 @@ bool setup_adb_session(const std::wstring &adb_exe,
 
     auto state = run_adb(adb_exe, target + L" get-state", 5000, cancel_flag);
     if (!state.ok || trim(state.output) != "device") {
-        error_out = "ADB device not ready (" + trim(state.output) + "). Check USB debugging and authorization.";
+        error_out = "ADB device not ready (" + trim(state.output) + "). Check USB/Wireless ADB debugging and authorization.";
         return false;
     }
 
-    if (!forward_single_port(adb_exe, target, port, error_out, cancel_flag)) {
+    if (!forward_single_port(adb_exe, serial, target, port, error_out, cancel_flag)) {
         return false;
     }
     if (audio_port != 0 && audio_port != port) {
         std::string audio_err;
-        forward_single_port(adb_exe, target, audio_port, audio_err, cancel_flag);
+        forward_single_port(adb_exe, serial, target, audio_port, audio_err, cancel_flag);
     }
     if (control_port != 0 && control_port != port && control_port != audio_port) {
         std::string ctrl_err;
-        forward_single_port(adb_exe, target, control_port, ctrl_err, cancel_flag);
+        forward_single_port(adb_exe, serial, target, control_port, ctrl_err, cancel_flag);
     }
 
     if (launch_app && !is_cancelled(cancel_flag)) {

@@ -30,7 +30,7 @@ final class AudioReceiver implements Runnable {
     private static final int STREAM_BUF_BYTES = 65536;
     private static final int HANDSHAKE_TIMEOUT_MS = 15000;
     private static final int STREAM_TIMEOUT_MS = 5000;
-    private static final int DEFAULT_TARGET_BUF_MS = 45;
+    private static final int DEFAULT_TARGET_BUF_MS = 100;
     private static final long SILENCE_PAUSE_MS = 1500L;
     private static final long DROP_LOG_INTERVAL_NS = 2_000_000_000L;
 
@@ -46,7 +46,7 @@ final class AudioReceiver implements Runnable {
     }
 
     void setTargetBufferMs(int ms) {
-        int clamped = Math.max(15, Math.min(300, ms));
+        int clamped = Math.max(15, Math.min(200, ms));
         requestedTargetBufMs = clamped;
     }
 
@@ -252,7 +252,7 @@ final class AudioReceiver implements Runnable {
     }
 
     private static int computeTargetBacklogBytes(int sampleRate, int frameBytes, int targetMs) {
-        int tgtMs = Math.max(15, (targetMs * 3) / 5);
+        int tgtMs = Math.max(10, (targetMs * 3) / 5);
         return (int) (((long) sampleRate * frameBytes * tgtMs) / 1000L);
     }
 

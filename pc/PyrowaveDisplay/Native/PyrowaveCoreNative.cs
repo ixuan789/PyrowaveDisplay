@@ -213,9 +213,6 @@ internal static unsafe class PyrowaveCoreNative
         private byte _pad0;
         public uint GpuLuidLow;
         public int GpuLuidHigh;
-        public ushort AudioBufferMs;
-        private ushort _padAudio;
-        private uint _padEnd;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -261,9 +258,6 @@ internal static unsafe class PyrowaveCoreNative
         private byte _pad3;
         public uint GpuLuidLow;
         public int GpuLuidHigh;
-        public ushort AudioBufferMs;
-        private ushort _padAudio;
-        private uint _padEnd;
     }
 
     [StructLayout(LayoutKind.Sequential)]

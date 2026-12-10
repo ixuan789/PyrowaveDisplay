@@ -67,6 +67,22 @@ struct SyntheticPointerApi {
     }
 };
 
+// Ensure touch/pen/mouse coordinate injection runs in Per-Monitor-V2 DPI awareness
+// so ptPixelLocation and GetSystemMetrics(SM_*VIRTUALSCREEN) always match DXGI physical coordinates.
+void ensure_input_thread_per_monitor_dpi() {
+    thread_local bool configured = false;
+    if (configured) return;
+    configured = true;
+    using PfnSetThreadDpiAwarenessContext = DPI_AWARENESS_CONTEXT(WINAPI *)(DPI_AWARENESS_CONTEXT);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (!u32) return;
+    auto fn = reinterpret_cast<PfnSetThreadDpiAwarenessContext>(
+        GetProcAddress(u32, "SetThreadDpiAwarenessContext"));
+    if (fn) {
+        fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 // InitializeTouchInjection is process-wide; initialize once via std::call_once so
 // repeated sessions inside a single WinUI 3 process never fail with ERROR_ALREADY_INITIALIZED.
 bool ensure_process_touch_injection(DWORD &err_out) {
@@ -385,6 +401,7 @@ bool InputInjector::ensure_pen_initialized() {
 
 void InputInjector::handle_event(const uint8_t *payload, size_t len) {
     if (!payload || len < 2) return;
+    ensure_input_thread_per_monitor_dpi();
     std::lock_guard<std::mutex> lk(mu_);
 
     const uint8_t sub_type = payload[0];
@@ -418,13 +435,27 @@ void InputInjector::handle_touch(const uint8_t *payload, size_t len) {
         return;
     }
 
-    // Mark existing contacts as UPDATE by default; overwrite with incoming event actions.
-    for (auto &kv : active_touches_) {
-        kv.second.pointerInfo.pointerFlags =
-            POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+    // Track which active contacts are still present in this Android MotionEvent.
+    // Any previously active pointer missing from the packet has already lifted -> lift cleanly.
+    std::vector<uint32_t> incoming_pids;
+    incoming_pids.reserve(count);
+    for (uint8_t i = 0; i < count; i++) {
+        const uint8_t *c = payload + 2 + static_cast<size_t>(i) * stride;
+        incoming_pids.push_back(read_be32(c));
     }
 
     std::vector<uint32_t> to_remove;
+    for (auto &kv : active_touches_) {
+        bool still_present = std::find(incoming_pids.begin(), incoming_pids.end(), kv.first) != incoming_pids.end();
+        if (still_present) {
+            kv.second.pointerInfo.pointerFlags =
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+        } else {
+            kv.second.pointerInfo.pointerFlags = POINTER_FLAG_UP;
+            to_remove.push_back(kv.first);
+        }
+    }
+
     for (uint8_t i = 0; i < count; i++) {
         const uint8_t *c = payload + 2 + static_cast<size_t>(i) * stride;
         uint32_t pid = read_be32(c);
@@ -525,8 +556,9 @@ void InputInjector::handle_stylus(const uint8_t *payload, size_t len) {
     pti.penInfo.penFlags = pflags;
     pti.penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
     pti.penInfo.pressure = static_cast<UINT32>(std::clamp(std::lround(pressure * 1024.0), 0L, 1024L));
-    pti.penInfo.tiltX = static_cast<INT32>(std::clamp(std::lround(tilt_x * 90.0), -90L, 90L));
-    pti.penInfo.tiltY = static_cast<INT32>(std::clamp(std::lround(tilt_y * 90.0), -90L, 90L));
+    // InputDispatcher sends tilt_x / tilt_y already in degrees [-90, +90].
+    pti.penInfo.tiltX = static_cast<INT32>(std::clamp(std::lround(tilt_x), -90L, 90L));
+    pti.penInfo.tiltY = static_cast<INT32>(std::clamp(std::lround(tilt_y), -90L, 90L));
 
     switch (action) {
         case 0: // down

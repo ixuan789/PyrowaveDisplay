@@ -173,7 +173,7 @@ struct SessionOptions {
     uint8_t gamma_mode = 0;
     bool has_gpu_luid = false;
     LUID gpu_luid{};
-    uint16_t audio_buffer_ms = 45;
+    uint16_t audio_buffer_ms = 100;
 };
 
 void compute_virtual_size(const SessionOptions &opt, int dev_w, int dev_h, int &vdd_w, int &vdd_h) {
@@ -323,7 +323,7 @@ struct PwSession {
     uint8_t live_color_gamut_ = 0;
     uint8_t live_gamma_mode_ = 0;
     uint16_t live_hdr_max_nits_ = 1000;
-    uint16_t live_audio_buffer_ms_ = 45;
+    uint16_t live_audio_buffer_ms_ = 100;
     bool dirty_orientation_ = false;
     bool dirty_input_mask_ = false;
     bool dirty_color_config_ = false;
@@ -420,7 +420,7 @@ struct PwSession {
     }
 
     int32_t set_audio_buffer_ms(uint16_t buffer_ms) {
-        uint16_t clamped = static_cast<uint16_t>(std::clamp<int>(buffer_ms > 0 ? buffer_ms : 45, 15, 300));
+        uint16_t clamped = static_cast<uint16_t>(std::clamp<int>(buffer_ms > 0 ? buffer_ms : 100, 15, 200));
         std::lock_guard<std::mutex> lk(hot_mu_);
         live_audio_buffer_ms_ = clamped;
         dirty_audio_buffer_ = true;
@@ -693,7 +693,7 @@ struct PwSession {
                             has_disconnect_timer = true;
                             disconnect_since = Clock::now();
                         }
-                        log(PW_LOG_WARN, "等待 USB 设备: " + err);
+                        log(PW_LOG_WARN, "等待 ADB 设备: " + err);
                         sleep_ms(1000);
                     }
                     continue;
@@ -705,7 +705,7 @@ struct PwSession {
             if (stop_flag_.load(std::memory_order_acquire)) break;
 
             if (opt_.enable_audio) {
-                uint16_t cur_audio_ms = 45;
+                uint16_t cur_audio_ms = 100;
                 {
                     std::lock_guard<std::mutex> hlk(hot_mu_);
                     cur_audio_ms = live_audio_buffer_ms_;
@@ -814,6 +814,12 @@ struct PwSession {
 
             const size_t max_frame_bytes =
                 compute_frame_budget(opt_.frame_kb, opt_.bitrate_mbps, opt_.fps, opt_.chroma444, out_w, out_h);
+            // Dynamic audio-headroom budget: starts at full target max_frame_bytes, and only backs off
+            // if real-time link_ms indicates genuine ADB pipe saturation while audio is enabled.
+            size_t active_frame_bytes = max_frame_bytes;
+            const size_t min_audio_guard_bytes =
+                std::max<size_t>(48 * 1024, (max_frame_bytes / 2 + 4095u) & ~size_t(4095u));
+            bool audio_guard_active = false;
 
             {
                 char msg[320];
@@ -909,10 +915,10 @@ struct PwSession {
                         err = "D3D11 fence signal failed";
                         return false;
                     }
-                    return encoder.encode_gpu(fval, max_frame_bytes, encoded, err);
+                    return encoder.encode_gpu(fval, active_frame_bytes, encoded, err);
                 } else {
                     if (!capture.readback_cpu_yuv(cpu_yuv, err)) return false;
-                    return encoder.encode_cpu(cpu_yuv, max_frame_bytes, encoded, err);
+                    return encoder.encode_cpu(cpu_yuv, active_frame_bytes, encoded, err);
                 }
             };
 
@@ -998,7 +1004,7 @@ struct PwSession {
                 std::string ctrl_err;
                 if (control_client.connect(opt_.host, control_port, 2000, ctrl_err, &stop_flag_)) {
                     uint8_t cur_orient = 0, cur_mask = 0, cur_gamut = 0, cur_gamma = 0;
-                    uint16_t cur_nits = 1000, cur_audio_ms = 45;
+                    uint16_t cur_nits = 1000, cur_audio_ms = 100;
                     {
                         std::lock_guard<std::mutex> hlk(hot_mu_);
                         cur_orient = live_orientation_;
@@ -1046,7 +1052,7 @@ struct PwSession {
             auto apply_pending_hot_updates = [&]() {
                 bool do_orient = false, do_mask = false, do_color = false, do_audio_buf = false;
                 uint8_t orient = 0, mask = 0, gamut = 0, gamma = 0;
-                uint16_t nits = 1000, audio_ms = 45;
+                uint16_t nits = 1000, audio_ms = 100;
                 {
                     std::lock_guard<std::mutex> hlk(hot_mu_);
                     if (dirty_audio_buffer_) {
@@ -1093,6 +1099,20 @@ struct PwSession {
             };
 
             auto emit_stats_window = [&](double win_sec) {
+                // Keep touch/stylus target rect synced even if the user drags monitor layout in Windows Settings.
+                if (!disp.output_name.empty()) {
+                    DEVMODEW dm{};
+                    dm.dmSize = sizeof(dm);
+                    if (EnumDisplaySettingsExW(disp.output_name.c_str(), ENUM_CURRENT_SETTINGS, &dm, 0) &&
+                        dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+                        RECT live_rect{};
+                        live_rect.left = dm.dmPosition.x;
+                        live_rect.top = dm.dmPosition.y;
+                        live_rect.right = dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth);
+                        live_rect.bottom = dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight);
+                        input_injector.set_target_rect(live_rect);
+                    }
+                }
                 if (!cbs_.on_telemetry) return;
                 double fps_now = win_frames > 0 ? (win_frames / win_sec) : 0.0;
                 double mbps = (win_bytes * 8.0) / (win_sec * 1e6);
@@ -1116,6 +1136,37 @@ struct PwSession {
                 }
                 double total_ms = avg_enc + link_ms + dec_ms;
                 double enc_load = std::min(100.0, avg_enc / (1000.0 / fps_for_load) * 100.0);
+
+                // Real-time audio-headroom bandwidth guard: when audio is enabled and the shared ADB pipe
+                // actually saturates (link_ms > 90% of frame budget), dynamically trim video frame budget
+                // so PWA1 audio (1.54 Mbps PCM + burst margin) and PWC1 control never starve; smoothly recover
+                // back to full target bitrate once link_ms drops below 65% of frame budget.
+                if (opt_.enable_audio && !opt_.test_pattern && win_acks >= 4 && max_frame_bytes > min_audio_guard_bytes) {
+                    const double target_budget_ms = 1000.0 / static_cast<double>(std::max(1, opt_.fps));
+                    if (link_ms > target_budget_ms * 0.90) {
+                        size_t next_bytes = static_cast<size_t>(active_frame_bytes * 0.90);
+                        next_bytes = std::max(min_audio_guard_bytes, (next_bytes + 4095u) & ~size_t(4095u));
+                        if (next_bytes < active_frame_bytes) {
+                            active_frame_bytes = next_bytes;
+                            if (!audio_guard_active) {
+                                audio_guard_active = true;
+                                char gmsg[180];
+                                std::snprintf(gmsg, sizeof(gmsg),
+                                              "[音频带宽保护] 检测到链路拥塞 (link %.1f ms / %.1f ms)，动态回退视频帧预算至 %zu KiB 以保障音频",
+                                              link_ms, target_budget_ms, active_frame_bytes / 1024);
+                                log(PW_LOG_DEBUG, gmsg);
+                            }
+                        }
+                    } else if (active_frame_bytes < max_frame_bytes && link_ms < target_budget_ms * 0.65) {
+                        size_t next_bytes = static_cast<size_t>(active_frame_bytes * 1.05) + 4096u;
+                        next_bytes = std::min(max_frame_bytes, (next_bytes + 4095u) & ~size_t(4095u));
+                        active_frame_bytes = next_bytes;
+                        if (active_frame_bytes >= max_frame_bytes && audio_guard_active) {
+                            audio_guard_active = false;
+                            log(PW_LOG_DEBUG, "[音频带宽保护] 链路余量恢复，已还原目标视频码率。");
+                        }
+                    }
+                }
 
                 PwTelemetry tel{};
                 tel.struct_size = sizeof(PwTelemetry);
@@ -1520,7 +1571,7 @@ PW_CORE_API PwSessionHandle PW_CALL pw_session_create(const PwSessionConfig *cfg
     opt.chroma444 = (cfg->chroma444 != 0);
     opt.hdr_mode = cfg->hdr_mode;
     opt.fps = std::clamp(cfg->fps > 0 ? cfg->fps : 60, 1, 240);
-    opt.bitrate_mbps = cfg->bitrate_mbps > 0.0 ? std::clamp(cfg->bitrate_mbps, 5.0, 2000.0) : 0.0;
+    opt.bitrate_mbps = cfg->bitrate_mbps > 0.0 ? std::clamp(cfg->bitrate_mbps, 5.0, 3200.0) : 0.0;
     opt.frame_kb = cfg->frame_kb > 0 ? std::clamp(cfg->frame_kb, 16, 15360) : 0;
     opt.port = cfg->port != 0 ? cfg->port : usbdisplay::PWD1_DEFAULT_PORT;
     opt.host = (cfg->host_utf8 && cfg->host_utf8[0] != '\0') ? std::string(cfg->host_utf8) : std::string("127.0.0.1");
@@ -1561,8 +1612,8 @@ PW_CORE_API PwSessionHandle PW_CALL pw_session_create(const PwSessionConfig *cfg
     opt.gpu_luid.LowPart = cfg->gpu_luid_low;
     opt.gpu_luid.HighPart = cfg->gpu_luid_high;
     opt.audio_buffer_ms = cfg->audio_buffer_ms != 0
-                              ? static_cast<uint16_t>(std::clamp<int>(cfg->audio_buffer_ms, 15, 300))
-                              : 45u;
+                              ? static_cast<uint16_t>(std::clamp<int>(cfg->audio_buffer_ms, 15, 200))
+                              : 100u;
 
     return new PwSession(opt, local_cbs);
 }

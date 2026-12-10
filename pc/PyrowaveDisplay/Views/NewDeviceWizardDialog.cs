@@ -17,8 +17,8 @@ using Windows.UI;
 namespace PyrowaveDisplay.Views;
 
 /// <summary>
-/// 4-step Fluent OOBE New Device Wizard:
-/// 1. Client APK  2. Display Registration  3. Native Client Decode Benchmark  4. Recommended Profile
+/// 4-step Fluent Configuration Wizard (配置向导):
+/// 1. Client APK  2. Display Registration  3. ADB Link Speed & Decode Benchmark  4. Recommended Profile
 /// </summary>
 internal static class NewDeviceWizardDialog
 {
@@ -204,17 +204,19 @@ internal static class NewDeviceWizardDialog
         var dispatcher = DispatcherQueue.GetForCurrentThread();
         int step = 0;
         double measuredDecodeEq = dev.MaxDecodeEqMPix;
+        double measuredLinkMbps = dev.MeasuredLinkMbps;
+        double measuredLinkRttMs = dev.MeasuredLinkRttMs;
         string editedName = dev.DisplayName;
         bool autoConnectChecked = dev.AutoConnectOnPlug;
         bool apkDone = dev.ClientApkInstalled && dev.ClientApkVersionCode >= DeviceProbeService.BundledApkVersionCode;
 
-        string[] stepLabels = ["客户端", "显示注册", "解码评估", "推荐配置"];
+        string[] stepLabels = ["客户端", "显示注册", "链路与解码", "推荐配置"];
         var stepperHost = new ContentControl { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         var bodyHost = new ContentControl
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            MinHeight = 310
+            MinHeight = 330
         };
 
         var prevBtn = new Button { Content = "上一步", Width = 92 };
@@ -245,7 +247,7 @@ internal static class NewDeviceWizardDialog
         if (Application.Current.Resources.TryGetValue("DividerStrokeColorDefaultBrush", out var divBrush) && divBrush is Brush db)
             divider.Background = db;
 
-        var root = new StackPanel { Spacing = 10, Width = 480 };
+        var root = new StackPanel { Spacing = 10, Width = 500 };
         root.Children.Add(stepperHost);
         root.Children.Add(divider);
         root.Children.Add(bodyHost);
@@ -253,20 +255,27 @@ internal static class NewDeviceWizardDialog
 
         bool completed = false;
         CancelBox? activeCancel = null;
+        CancellationTokenSource? activeLinkCts = null;
 
-        void CancelDecodeBench()
+        void CancelAllBenchmarks()
         {
             var box = activeCancel;
             if (box is not null) Interlocked.Exchange(ref box.CancelFlag, 1);
+            var cts = Interlocked.Exchange(ref activeLinkCts, null);
+            if (cts is not null)
+            {
+                try { cts.Cancel(); } catch { }
+                try { cts.Dispose(); } catch { }
+            }
         }
 
         var dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
-            Title = $"新设备向导 · {dev.ShortTitle}",
+            Title = $"配置向导 · {dev.ShortTitle}",
             Content = root
         };
-        dialog.Closing += (_, _) => CancelDecodeBench();
+        dialog.Closing += (_, _) => CancelAllBenchmarks();
 
         void RenderStep()
         {
@@ -425,7 +434,12 @@ internal static class NewDeviceWizardDialog
                 var t0 = AppTheme.CreateInfoTile("原生分辨率", $"{dev.NativeWidth} × {dev.NativeHeight}", $"物理 {dev.PhysicalWidthMm}×{dev.PhysicalHeightMm} mm · {dev.DensityDpi} DPI");
                 var t1 = AppTheme.CreateInfoTile("刷新率", $"最高 {dev.SupportedRefreshRates.Max()} Hz", $"支持 {string.Join("/", dev.SupportedRefreshRates)} Hz");
                 var t2 = AppTheme.CreateInfoTile("色彩与 HDR", dev.SupportsHdr ? $"HDR10 · {dev.ColorDepthBits}-bit" : "SDR · 8-bit Full", dev.SupportsHdr ? $"峰值 {dev.MaxLuminanceNits} nits · {string.Join("/", dev.HdrFormats)}" : "标准 sRGB 全范围");
-                var t3 = AppTheme.CreateInfoTile("USB 与模式表", dev.UsbSpeed, $"固定身份注册 · 共 {dev.Resolutions.Count} 项分辨率");
+                string linkTileTitle = dev.IsWireless ? "无线 ADB 连接" : "USB 与模式表";
+                string linkTileVal = measuredLinkMbps >= 10.0 ? $"实测 {measuredLinkMbps:0} Mbps" : dev.UsbSpeed;
+                string linkTileSub = dev.IsWireless
+                    ? $"{dev.UsbSpeed} · 共 {dev.Resolutions.Count} 项分辨率"
+                    : $"固定身份注册 · 共 {dev.Resolutions.Count} 项分辨率";
+                var t3 = AppTheme.CreateInfoTile(linkTileTitle, linkTileVal, linkTileSub);
 
                 Grid.SetRow(t0, 0); Grid.SetColumn(t0, 0);
                 Grid.SetRow(t1, 0); Grid.SetColumn(t1, 1);
@@ -451,6 +465,7 @@ internal static class NewDeviceWizardDialog
 
                 var topGrid = new Grid
                 {
+                    ColumnSpacing = 8,
                     ColumnDefinitions =
                     {
                         new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
@@ -458,20 +473,79 @@ internal static class NewDeviceWizardDialog
                     }
                 };
                 var topStack = new StackPanel { Spacing = 2 };
-                topStack.Children.Add(new TextBlock { Text = "解码性能评估", FontSize = 15, FontWeight = FontWeights.SemiBold });
-                topStack.Children.Add(new TextBlock { Text = "测试设备本地解码能力，用于匹配最佳分辨率与帧率", FontSize = 12, Opacity = 0.65, TextWrapping = TextWrapping.Wrap });
+                topStack.Children.Add(new TextBlock { Text = "链路测速与解码评估", FontSize = 15, FontWeight = FontWeights.SemiBold });
+                topStack.Children.Add(new TextBlock
+                {
+                    Text = dev.IsWireless
+                        ? "通过无线 ADB 通道实测可用带宽与设备解码能力，用于推荐最佳码率与帧率"
+                        : "通过 ADB 通道实测链路带宽与设备解码能力，用于匹配最佳分辨率、码率与帧率",
+                    FontSize = 12,
+                    Opacity = 0.65,
+                    TextWrapping = TextWrapping.Wrap
+                });
                 Grid.SetColumn(topStack, 0);
 
-                var runBtn = new Button { Content = measuredDecodeEq > 0 ? "重新评估" : "开始评估", Width = 110 };
+                var runBtn = new Button { Content = (measuredDecodeEq > 0 || measuredLinkMbps > 0) ? "重新评估" : "开始评估", Width = 104 };
                 AppTheme.ApplyAccentButton(runBtn);
                 Grid.SetColumn(runBtn, 1);
                 topGrid.Children.Add(topStack);
                 topGrid.Children.Add(runBtn);
 
+                // ---- Card 1: ADB Channel Link Speed Probe ----
+                var linkVal = new TextBlock
+                {
+                    Text = measuredLinkMbps >= 10.0
+                        ? $"实测 {measuredLinkMbps:0} Mbps" + (measuredLinkRttMs > 0 ? $" · RTT {measuredLinkRttMs:0.0} ms" : "")
+                        : (dev.IsWireless ? "无线链路尚未测速（推荐探测以解锁高速码率）" : "链路尚未测速（将默认按 USB 规格估算）"),
+                    FontSize = 14,
+                    FontWeight = FontWeights.SemiBold
+                };
+                var linkSub = new TextBlock
+                {
+                    Text = measuredLinkMbps >= 10.0
+                        ? $"{dev.UsbSpeed} · 为音频/控制预留 {PerformanceModel.GetReservedUsbMbps(dev.EnableAudio):0} Mbps 后视频可用 {PerformanceModel.GetVideoUsbBudgetMbps(measuredLinkMbps, dev.EnableAudio):0} Mbps"
+                        : $"{dev.UsbSpeed} · 约 2.5 秒完成 ADB 通道吞吐探测",
+                    FontSize = 12,
+                    Opacity = 0.65,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                var linkOnlyBtn = new Button { Content = "仅测链路", Width = 88, VerticalAlignment = VerticalAlignment.Center };
+                var linkBar = new ProgressBar { Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed };
+
+                var linkHeader = new Grid
+                {
+                    ColumnSpacing = 10,
+                    ColumnDefinitions =
+                    {
+                        new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                        new ColumnDefinition { Width = GridLength.Auto }
+                    }
+                };
+                var linkTextStack = new StackPanel { Spacing = 2 };
+                linkTextStack.Children.Add(linkVal);
+                linkTextStack.Children.Add(linkSub);
+                Grid.SetColumn(linkTextStack, 0);
+                Grid.SetColumn(linkOnlyBtn, 1);
+                linkHeader.Children.Add(linkTextStack);
+                linkHeader.Children.Add(linkOnlyBtn);
+
+                var linkInner = new StackPanel { Spacing = 6 };
+                linkInner.Children.Add(linkHeader);
+                linkInner.Children.Add(linkBar);
+                var linkCard = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    BorderThickness = new Thickness(1),
+                    Padding = new Thickness(14, 10, 14, 10),
+                    Child = linkInner
+                };
+                AppTheme.ApplyCardSurface(linkCard);
+
+                // ---- Card 2: Decode Benchmark ----
                 var rowsStack = new StackPanel { Spacing = 4 };
                 var rowsScroll = new ScrollViewer
                 {
-                    MaxHeight = 168,
+                    MaxHeight = 136,
                     VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                     HorizontalScrollMode = ScrollMode.Disabled,
                     HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
@@ -486,13 +560,13 @@ internal static class NewDeviceWizardDialog
 
                 var resVal = new TextBlock
                 {
-                    Text = measuredDecodeEq > 0 ? $"{measuredDecodeEq:0} EQ-MPix/s" : "尚未评估（可直接跳过或立即测试）",
-                    FontSize = 16,
+                    Text = measuredDecodeEq > 0 ? $"解码上限 {measuredDecodeEq:0} EQ-MPix/s" : "解码尚未评估（可直接跳过或点击开始评估）",
+                    FontSize = 14,
                     FontWeight = FontWeights.SemiBold
                 };
                 var resSub = new TextBlock
                 {
-                    Text = measuredDecodeEq > 0 ? $"等效解码上限：{PerformanceModel.FormatTierEquivalent(measuredDecodeEq)}" : "评估完成后将自动匹配适合该设备的参数",
+                    Text = measuredDecodeEq > 0 ? $"等效解码能力：{PerformanceModel.FormatTierEquivalent(measuredDecodeEq)}" : "评估完成后将自动匹配适合该设备的参数",
                     FontSize = 12,
                     Opacity = 0.65,
                     TextWrapping = TextWrapping.Wrap
@@ -509,24 +583,100 @@ internal static class NewDeviceWizardDialog
                 };
                 AppTheme.ApplyCardSurface(resCard);
 
+                async Task<bool> RunLinkProbeAsync(CancellationToken ct)
+                {
+                    linkBar.Visibility = Visibility.Visible;
+                    linkBar.IsIndeterminate = false;
+                    linkBar.Value = 4;
+                    linkVal.Text = "正在通过 ADB 通道测速...";
+                    linkVal.Foreground = null;
+                    linkSub.Text = "预热连接并测试持续传输吞吐（约 2.5 秒）";
+
+                    bool preferPwc1 = dev.ClientApkInstalled && dev.ClientApkVersionCode >= 7;
+                    var linkRes = await LinkBenchmarkService.RunAdbLinkSpeedTestAsync(
+                        dev.Serial,
+                        preferPwc1,
+                        (pct, liveMbps) => dispatcher.TryEnqueue(() =>
+                        {
+                            if (ct.IsCancellationRequested) return;
+                            linkBar.Value = pct;
+                            linkVal.Text = $"测速中 · 实时 {liveMbps:0} Mbps";
+                        }),
+                        ct);
+
+                    if (ct.IsCancellationRequested) return false;
+
+                    linkBar.Visibility = Visibility.Collapsed;
+                    if (linkRes.Success && linkRes.ThroughputMbps >= 10.0)
+                    {
+                        measuredLinkMbps = Math.Round(linkRes.ThroughputMbps);
+                        measuredLinkRttMs = Math.Round(linkRes.RttMs, 1);
+                        double videoAvail = PerformanceModel.GetVideoUsbBudgetMbps(measuredLinkMbps, dev.EnableAudio);
+                        double reserved = PerformanceModel.GetReservedUsbMbps(dev.EnableAudio);
+                        linkVal.Text = $"实测 {measuredLinkMbps:0} Mbps · RTT {measuredLinkRttMs:0.0} ms";
+                        linkVal.Foreground = new SolidColorBrush(AppTheme.SuccessGreen);
+                        linkSub.Text = $"{linkRes.MethodLabel} · 视频可用 {videoAvail:0} Mbps（已为音频/控制预留 {reserved:0} Mbps）";
+                        log($"ADB 链路测速完成 ({dev.ShortTitle}, {linkRes.MethodLabel})：{measuredLinkMbps:0} Mbps, RTT {measuredLinkRttMs:0.0} ms");
+                        return true;
+                    }
+
+                    linkVal.Text = "链路测速未成功";
+                    linkVal.Foreground = new SolidColorBrush(AppTheme.WarningAmber);
+                    linkSub.Text = string.IsNullOrEmpty(linkRes.Error) ? "请确认 ADB 连接稳定后重试" : linkRes.Error;
+                    log($"ADB 链路测速失败 ({dev.ShortTitle})：{linkRes.Error}");
+                    return false;
+                }
+
+                linkOnlyBtn.Click += async (_, _) =>
+                {
+                    CancelAllBenchmarks();
+                    var cts = new CancellationTokenSource();
+                    activeLinkCts = cts;
+                    runBtn.IsEnabled = false;
+                    linkOnlyBtn.IsEnabled = false;
+                    try
+                    {
+                        await RunLinkProbeAsync(cts.Token);
+                    }
+                    finally
+                    {
+                        if (!cts.IsCancellationRequested)
+                        {
+                            runBtn.IsEnabled = true;
+                            linkOnlyBtn.IsEnabled = true;
+                        }
+                    }
+                };
+
                 runBtn.Click += async (_, _) =>
                 {
+                    CancelAllBenchmarks();
+                    var cancelBox = new CancelBox();
+                    activeCancel = cancelBox;
+                    var cts = new CancellationTokenSource();
+                    activeLinkCts = cts;
+
+                    runBtn.IsEnabled = false;
+                    linkOnlyBtn.IsEnabled = false;
+
+                    // Phase 1: ADB Channel Link Speed Test (~2.5s, works on both Wireless & USB ADB)
+                    await RunLinkProbeAsync(cts.Token);
+                    if (cts.IsCancellationRequested || Volatile.Read(ref cancelBox.CancelFlag) != 0) return;
+
+                    // Phase 2: Native Client Decode Benchmark over ADB PWC1
                     if (!PyrowaveCoreNative.TryCheckDllLoaded(out var dllErr))
                     {
                         string dllPath = System.IO.Path.Combine(AppContext.BaseDirectory, PyrowaveCoreNative.DllName);
                         resVal.Text = System.IO.File.Exists(dllPath) ? "核心库加载失败" : "未找到核心库";
                         resSub.Text = dllErr;
                         log($"[设备解码评估] {resVal.Text}: {dllErr}");
+                        runBtn.IsEnabled = true;
+                        linkOnlyBtn.IsEnabled = true;
                         return;
                     }
 
-                    CancelDecodeBench();
-                    var cancelBox = new CancelBox();
-                    activeCancel = cancelBox;
-
-                    runBtn.IsEnabled = false;
                     rowsStack.Children.Clear();
-                    resVal.Text = "正在启动设备客户端...";
+                    resVal.Text = "正在启动设备客户端进行解码评估...";
                     resVal.Foreground = null;
                     resSub.Text = "每档测试 3 秒，通过即自动停止";
 
@@ -583,7 +733,7 @@ internal static class NewDeviceWizardDialog
                             {
                                 foundPassing = true;
                                 measuredDecodeEq = Math.Round(Math.Max(stepEq, derivedEq));
-                                resVal.Text = $"{measuredDecodeEq:0} EQ-MPix/s";
+                                resVal.Text = $"解码上限 {measuredDecodeEq:0} EQ-MPix/s";
                                 resVal.Foreground = null;
                                 resSub.Text = $"已通过 {dev.NativeWidth}×{dev.NativeHeight} @ {hz} Hz {chromaLabel}（等效上限：{PerformanceModel.FormatTierEquivalent(measuredDecodeEq)}）";
                                 log($"解码评估通过 ({dev.ShortTitle})：{hz} Hz {chromaLabel}, avg {snap.AvgMs:0.0} ms -> {measuredDecodeEq:0} EQ-MPix/s");
@@ -606,21 +756,23 @@ internal static class NewDeviceWizardDialog
                             }
                             else
                             {
-                                resVal.Text = "评估未成功";
+                                resVal.Text = "解码评估未成功";
                                 resVal.Foreground = new SolidColorBrush(AppTheme.WarningAmber);
                                 resSub.Text = string.IsNullOrEmpty(lastError)
-                                    ? "请确认设备客户端已打开且 USB 调试已授权后重试"
+                                    ? "请确认设备客户端已打开且 ADB 调试已授权后重试"
                                     : lastError;
                             }
                         }
 
                         runBtn.Content = "重新评估";
                         runBtn.IsEnabled = true;
+                        linkOnlyBtn.IsEnabled = true;
                     }
                 };
 
-                var sp = new StackPanel { Spacing = 10 };
+                var sp = new StackPanel { Spacing = 8 };
                 sp.Children.Add(topGrid);
+                sp.Children.Add(linkCard);
                 sp.Children.Add(rowsScroll);
                 sp.Children.Add(resCard);
                 bodyHost.Content = sp;
@@ -629,12 +781,15 @@ internal static class NewDeviceWizardDialog
             {
                 double hostMax = registry.HostMaxEncodeEqMPix > 0 ? registry.HostMaxEncodeEqMPix : 4000.0;
                 double clientMax = measuredDecodeEq > 0 ? measuredDecodeEq : 1650.0;
-                double usbMax = PerformanceModel.EstimateUsbLinkMbps(dev.UsbSpeed);
+                double linkMax = measuredLinkMbps >= 10.0
+                    ? Math.Clamp(measuredLinkMbps, PerformanceModel.MinManualMbps, PerformanceModel.MaxManualMbps)
+                    : PerformanceModel.EstimateLinkMbps(dev);
 
                 var est = PerformanceModel.Estimate(
                     dev.NativeWidth, dev.NativeHeight, dev.CurrentRefreshHz,
                     chroma444: false, hdr10: false,
-                    hostMax, clientMax, usbMax, inFlight: 2);
+                    hostMax, clientMax, linkMax, inFlight: 2,
+                    enableAudio: dev.EnableAudio, isWireless: dev.IsWireless);
 
                 var pillColor = est.Feasibility switch
                 {
@@ -660,9 +815,10 @@ internal static class NewDeviceWizardDialog
 
                 var summarySub = new TextBlock
                 {
-                    Text = $"推荐码率 {est.RecommendedBitrateMbps:0} Mbps（约 {est.FrameBudgetKiB:0} KiB/帧）· 预计管线延迟 {est.EstimatedFrameMs:0.0} ms",
+                    Text = $"推荐视频码率 {est.EffectiveBitrateMbps:0} Mbps（约 {est.FrameBudgetKiB:0} KiB/帧 · 已为音频/控制预留 {est.ReservedUsbMbps:0} Mbps）· 预计管线延迟 {est.EstimatedFrameMs:0.0} ms",
                     FontSize = 12,
-                    Opacity = 0.7
+                    Opacity = 0.7,
+                    TextWrapping = TextWrapping.Wrap
                 };
 
                 var recStack = new StackPanel { Spacing = 4 };
@@ -677,9 +833,14 @@ internal static class NewDeviceWizardDialog
                 };
                 AppTheme.ApplyCardSurface(recCard);
 
+                string linkMeterTitle = dev.IsWireless ? "无线 ADB 链路带宽" : "USB 链路带宽";
+                string linkMeterDetail = measuredLinkMbps >= 10.0
+                    ? $"实测 {linkMax:0} Mbps（视频可用 {est.VideoUsbCapMbps:0} Mbps）"
+                    : $"估算 {linkMax:0} Mbps（视频可用 {est.VideoUsbCapMbps:0} Mbps）";
+
                 var metersCardInner = new StackPanel { Spacing = 10 };
                 metersCardInner.Children.Add(BuildLoadMeter("本机编码负载", est.HostLoadPercent, $"上限 {hostMax:0} EQ-MPix/s"));
-                metersCardInner.Children.Add(BuildLoadMeter("USB 链路带宽", est.UsbLoadPercent, $"上限约 {usbMax:0} Mbps"));
+                metersCardInner.Children.Add(BuildLoadMeter(linkMeterTitle, est.UsbLoadPercent, linkMeterDetail));
                 metersCardInner.Children.Add(BuildLoadMeter("设备解码负载", est.ClientLoadPercent, $"上限 {clientMax:0} EQ-MPix/s"));
                 var metersCard = new Border
                 {
@@ -692,7 +853,7 @@ internal static class NewDeviceWizardDialog
 
                 var autoCheck = new CheckBox
                 {
-                    Content = "此设备接入 USB 时自动启动客户端并开始投屏",
+                    Content = "此设备上线（USB 或无线 ADB）时自动启动客户端并开始投屏",
                     IsChecked = autoConnectChecked
                 };
                 autoCheck.Checked += (_, _) => autoConnectChecked = true;
@@ -706,10 +867,10 @@ internal static class NewDeviceWizardDialog
             }
         }
 
-        prevBtn.Click += (_, _) => { CancelDecodeBench(); if (step > 0) { step--; RenderStep(); } };
+        prevBtn.Click += (_, _) => { CancelAllBenchmarks(); if (step > 0) { step--; RenderStep(); } };
         nextBtn.Click += (_, _) =>
         {
-            CancelDecodeBench();
+            CancelAllBenchmarks();
             if (step < 3)
             {
                 step++;
@@ -719,19 +880,21 @@ internal static class NewDeviceWizardDialog
             {
                 if (!string.IsNullOrWhiteSpace(editedName)) dev.DisplayName = editedName.Trim();
                 if (measuredDecodeEq > 0) dev.MaxDecodeEqMPix = measuredDecodeEq;
+                if (measuredLinkMbps >= 10.0) dev.MeasuredLinkMbps = measuredLinkMbps;
+                if (measuredLinkRttMs > 0) dev.MeasuredLinkRttMs = measuredLinkRttMs;
                 dev.AutoConnectOnPlug = autoConnectChecked;
                 dev.WizardCompleted = true;
                 ProfileHelper.SaveRegistry(registry);
-                log($"完成新设备向导：{dev.ShortTitle}（解码上限 {dev.MaxDecodeEqMPix:0} EQ-MPix/s）");
+                log($"完成配置向导：{dev.ShortTitle}（链路 {(dev.MeasuredLinkMbps >= 10 ? $"{dev.MeasuredLinkMbps:0} Mbps 实测" : dev.UsbSpeed)}，解码上限 {dev.MaxDecodeEqMPix:0} EQ-MPix/s）");
                 completed = true;
                 dialog.Hide();
             }
         };
-        cancelBtn.Click += (_, _) => { CancelDecodeBench(); dialog.Hide(); };
+        cancelBtn.Click += (_, _) => { CancelAllBenchmarks(); dialog.Hide(); };
 
         RenderStep();
         await dialog.ShowAsync();
-        CancelDecodeBench();
+        CancelAllBenchmarks();
         return completed;
     }
 }

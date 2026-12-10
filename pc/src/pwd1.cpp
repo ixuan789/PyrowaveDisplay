@@ -197,7 +197,9 @@ bool Pwd1Client::send_all(const uint8_t *data, size_t len, std::string &error_ou
     SOCKET s = static_cast<SOCKET>(sock_);
     size_t sent = 0;
     while (sent < len) {
-        int chunk = static_cast<int>(len - sent > 0x400000 ? 0x400000 : len - sent);
+        // Send in 64 KiB slices so THREAD_PRIORITY_HIGHEST audio (PWA1) and control (PWC1) packets
+        // can interleave cleanly through the shared ADB transport without waiting behind multi-MiB video bursts.
+        int chunk = static_cast<int>(len - sent > 65536 ? 65536 : len - sent);
         int n = send(s, reinterpret_cast<const char *>(data + sent), chunk, 0);
         if (n <= 0) {
             error_out = wsa_err("TCP send failed");

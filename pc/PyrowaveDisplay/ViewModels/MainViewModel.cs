@@ -498,7 +498,7 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         _tracker.UpdateRequirement(true);
         if (!wasRunning)
         {
-            Settings.AppendLog("已开启实时 USB 热插拔监听 (ADB host:track-devices)");
+            Settings.AppendLog("已开启实时设备连接监听 (ADB host:track-devices)");
         }
     }
 

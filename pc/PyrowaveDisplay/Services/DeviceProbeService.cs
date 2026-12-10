@@ -16,8 +16,8 @@ namespace PyrowaveDisplay.Services;
 
 internal static partial class DeviceProbeService
 {
-    public const string BundledApkVersionName = "1.5";
-    public const int BundledApkVersionCode = 6;
+    public const string BundledApkVersionName = "1.6";
+    public const int BundledApkVersionCode = 7;
 
     [GeneratedRegex(@"versionCode=(\d+)")]
     private static partial Regex VersionCodeRegex();
@@ -42,6 +42,150 @@ internal static partial class DeviceProbeService
 
     [GeneratedRegex(@"(\d+(?:\.\d+)?)")]
     private static partial Regex DecimalRegex();
+
+    [GeneratedRegex(@"(?:Rx\s+Link\s+speed|Link\s+speed|Tx\s+Link\s+speed)\s*:\s*(\d+)\s*Mbps", RegexOptions.IgnoreCase)]
+    private static partial Regex WifiLinkSpeedRegex();
+
+    [GeneratedRegex(@"Rx\s+Link\s+speed\s*:\s*(\d+)\s*Mbps", RegexOptions.IgnoreCase)]
+    private static partial Regex WifiRxSpeedRegex();
+
+    [GeneratedRegex(@"Wi-?Fi\s+standard\s*:\s*([A-Za-z0-9\._\-]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex WifiStandardRegex();
+
+    [GeneratedRegex(@"Frequency\s*:\s*(\d+)\s*MHz", RegexOptions.IgnoreCase)]
+    private static partial Regex WifiFreqRegex();
+
+    [GeneratedRegex(@"\b(\d{1,3}(?:\.\d{1,3}){3})\b")]
+    private static partial Regex Ipv4Regex();
+
+    public static bool IsWirelessAdbSerial(string? serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return false;
+        string s = serial.Trim();
+        if (s.Contains("._adb-tls-connect._tcp", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("._adb._tcp", StringComparison.OrdinalIgnoreCase))
+            return true;
+        int colon = s.LastIndexOf(':');
+        if (colon > 0 && colon < s.Length - 1 &&
+            int.TryParse(s[(colon + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int port) &&
+            port > 0 && port <= 65535)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    public static async Task<bool> ForwardAdbPortAsync(string serial, int port)
+    {
+        if (string.IsNullOrWhiteSpace(serial) || port <= 0 || port > 65535) return false;
+        var (rc, _) = await RunProcessAsync(
+            FindAdbExecutable(),
+            $"-s \"{serial}\" forward tcp:{port} tcp:{port}",
+            6000).ConfigureAwait(false);
+        return rc == 0;
+    }
+
+    public static async Task<(bool Success, string Message)> ConnectWirelessAdbAsync(string address)
+    {
+        string target = address.Trim();
+        if (string.IsNullOrWhiteSpace(target)) return (false, "请输入设备 IP 和端口（如 192.168.1.100:5555）");
+        if (!target.Contains(':')) target += ":5555";
+        var (rc, output) = await RunProcessAsync(FindAdbExecutable(), $"connect \"{target}\"", 8000).ConfigureAwait(false);
+        string text = output.Trim();
+        bool ok = rc == 0 &&
+                  (text.Contains("connected to", StringComparison.OrdinalIgnoreCase) ||
+                   text.Contains("already connected", StringComparison.OrdinalIgnoreCase)) &&
+                  !text.Contains("failed", StringComparison.OrdinalIgnoreCase) &&
+                  !text.Contains("cannot connect", StringComparison.OrdinalIgnoreCase);
+        return (ok, string.IsNullOrEmpty(text) ? (ok ? $"已连接 {target}" : "连接失败") : text);
+    }
+
+    public static async Task<(bool Success, string Message)> PairWirelessAdbAsync(string address, string code)
+    {
+        string target = address.Trim();
+        string pin = code.Trim();
+        if (string.IsNullOrWhiteSpace(target) || string.IsNullOrWhiteSpace(pin))
+            return (false, "请输入配对地址 (IP:端口) 与 6 位配对码");
+        var (rc, output) = await RunProcessAsync(FindAdbExecutable(), $"pair \"{target}\" \"{pin}\"", 10000).ConfigureAwait(false);
+        string text = output.Trim();
+        bool ok = rc == 0 && text.Contains("Successfully paired", StringComparison.OrdinalIgnoreCase);
+        return (ok, string.IsNullOrEmpty(text) ? (ok ? "配对成功" : "配对失败") : text);
+    }
+
+    public static async Task<(bool Success, string TargetAddress, string Message)> EnableWirelessFromUsbAsync(string usbSerial, int port = 5555)
+    {
+        if (string.IsNullOrWhiteSpace(usbSerial))
+            return (false, "", "未指定 USB 设备");
+
+        string adb = FindAdbExecutable();
+        var (_, ipOut) = await RunProcessAsync(
+            adb,
+            $"-s \"{usbSerial}\" shell \"ip -4 route get 1.1.1.1 2>/dev/null; ip -4 addr show wlan0 2>/dev/null\"",
+            5000).ConfigureAwait(false);
+
+        string? deviceIp = null;
+        foreach (var rawLine in ipOut.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Contains(" src "))
+            {
+                int idx = line.IndexOf(" src ", StringComparison.Ordinal);
+                var m = Ipv4Regex().Match(line[(idx + 5)..]);
+                if (m.Success && !m.Groups[1].Value.StartsWith("127.", StringComparison.Ordinal))
+                {
+                    deviceIp = m.Groups[1].Value;
+                    break;
+                }
+            }
+            if (line.StartsWith("inet ", StringComparison.Ordinal))
+            {
+                var m = Ipv4Regex().Match(line);
+                if (m.Success && !m.Groups[1].Value.StartsWith("127.", StringComparison.Ordinal))
+                {
+                    deviceIp = m.Groups[1].Value;
+                    break;
+                }
+            }
+        }
+
+        if (string.IsNullOrEmpty(deviceIp))
+            return (false, "", "未能获取设备的 Wi-Fi IP 地址，请确认设备与电脑处于同一局域网");
+
+        var (rcTcp, tcpOut) = await RunProcessAsync(adb, $"-s \"{usbSerial}\" tcpip {port}", 6000).ConfigureAwait(false);
+        if (rcTcp != 0)
+            return (false, "", string.IsNullOrWhiteSpace(tcpOut) ? "开启 tcpip 模式失败" : tcpOut.Trim());
+
+        await Task.Delay(1200).ConfigureAwait(false);
+        string addr = $"{deviceIp}:{port}";
+        var (ok, msg) = await ConnectWirelessAdbAsync(addr).ConfigureAwait(false);
+        return (ok, addr, ok ? $"已切换为无线 ADB ({addr})，现在可以拔下 USB 线" : msg);
+    }
+
+    public static async Task<List<(string Name, string Address)>> DiscoverMdnsWirelessServicesAsync()
+    {
+        var list = new List<(string, string)>();
+        var (rc, output) = await RunProcessAsync(FindAdbExecutable(), "mdns services", 4000).ConfigureAwait(false);
+        if (rc != 0 || string.IsNullOrWhiteSpace(output)) return list;
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawLine in output.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (string.IsNullOrEmpty(line) || line.StartsWith("List of", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!line.Contains("_adb-tls-connect._tcp", StringComparison.OrdinalIgnoreCase)) continue;
+            var parts = line.Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 3)
+            {
+                string name = parts[0];
+                string addr = parts[^1];
+                if (addr.Contains(':') && seen.Add(addr))
+                {
+                    list.Add((name, addr));
+                }
+            }
+        }
+        return list;
+    }
 
     public static string FindBundledApk() => FindBundledFile("usb-display-debug.apk");
 
@@ -414,6 +558,10 @@ internal static partial class DeviceProbeService
                 if (string.IsNullOrWhiteSpace(existing.MonitorGuid)) existing.MonitorGuid = probed.MonitorGuid;
                 existing.AndroidVersion = probed.AndroidVersion;
                 existing.UsbSpeed = probed.UsbSpeed;
+                existing.IsWireless = probed.IsWireless;
+                existing.WifiPhyMbps = probed.WifiPhyMbps;
+                existing.WifiStandard = probed.WifiStandard;
+                existing.WifiFrequencyMhz = probed.WifiFrequencyMhz;
                 existing.NativeWidth = probed.NativeWidth;
                 existing.NativeHeight = probed.NativeHeight;
                 existing.DensityDpi = probed.DensityDpi;
@@ -447,12 +595,17 @@ internal static partial class DeviceProbeService
         string serial,
         Win32Interop.UsbConnectionSpeed hostUsbSpeed = Win32Interop.UsbConnectionSpeed.Unknown)
     {
+        bool isWireless = IsWirelessAdbSerial(serial);
+        string linkProbeSnippet = isWireless
+            ? "dumpsys wifi 2>/dev/null | grep -E 'mWifiInfo|Link speed|Wi-?Fi standard|Frequency' | head -n 4; "
+            : "for f in /sys/class/udc/*/current_speed; do s=$(cat \\\"$f\\\" 2>/dev/null); case \\\"$s\\\" in super-speed*|high-speed*|full-speed*|low-speed*) echo SPEED=$s; break;; esac; done; ";
+
         var cmd = $"-s \"{serial}\" shell \"" +
                   "echo MARKET=$(getprop ro.product.marketname); " +
                   "echo MODEL=$(getprop ro.product.model); " +
                   "echo BRAND=$(getprop ro.product.manufacturer); " +
                   "echo ANDROID=$(getprop ro.build.version.release); " +
-                  "for f in /sys/class/udc/*/current_speed; do s=$(cat \\\"$f\\\" 2>/dev/null); case \\\"$s\\\" in super-speed*|high-speed*|full-speed*|low-speed*) echo SPEED=$s; break;; esac; done; " +
+                  linkProbeSnippet +
                   "wm size; wm density; " +
                   "dumpsys package org.pyrowave.usbdisplay | grep -E 'versionCode=|versionName=' | head -n 2; " +
                   "dumpsys display | grep -E 'DisplayModeRecord|desiredMaxLuminance|mHdrCapabilities|mBrightnessLevelsNits' | head -n 14\"";
@@ -461,6 +614,8 @@ internal static partial class DeviceProbeService
         if (rc != 0 && string.IsNullOrWhiteSpace(output)) return null;
 
         string market = "", model = "", brand = "", android = "", speed = "";
+        int wifiPhyMbps = 0, wifiRxMbps = 0, wifiFreqMhz = 0;
+        string wifiStdRaw = "";
         int physW = 1920, physH = 1080, dpi = 320;
         bool apkInstalled = false;
         string apkVerName = "";
@@ -477,6 +632,31 @@ internal static partial class DeviceProbeService
             else if (line.StartsWith("BRAND=")) brand = line["BRAND=".Length..].Trim();
             else if (line.StartsWith("ANDROID=")) android = line["ANDROID=".Length..].Trim();
             else if (line.StartsWith("SPEED=")) speed = line["SPEED=".Length..].Trim();
+            else if (isWireless && (line.Contains("mWifiInfo") || line.Contains("Link speed", StringComparison.OrdinalIgnoreCase) || line.Contains("Frequency", StringComparison.OrdinalIgnoreCase)))
+            {
+                var mRx = WifiRxSpeedRegex().Match(line);
+                if (mRx.Success && int.TryParse(mRx.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var rxVal) && rxVal > 0)
+                {
+                    wifiRxMbps = Math.Max(wifiRxMbps, rxVal);
+                }
+                foreach (Match mSpd in WifiLinkSpeedRegex().Matches(line))
+                {
+                    if (int.TryParse(mSpd.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var spdVal) && spdVal > 0)
+                    {
+                        wifiPhyMbps = Math.Max(wifiPhyMbps, spdVal);
+                    }
+                }
+                var mStd = WifiStandardRegex().Match(line);
+                if (mStd.Success && string.IsNullOrEmpty(wifiStdRaw))
+                {
+                    wifiStdRaw = mStd.Groups[1].Value.Trim().TrimEnd(',');
+                }
+                var mFreq = WifiFreqRegex().Match(line);
+                if (mFreq.Success && int.TryParse(mFreq.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var fVal) && fVal > 0)
+                {
+                    wifiFreqMhz = fVal;
+                }
+            }
             else if (line.Contains("versionCode="))
             {
                 var mc = VersionCodeRegex().Match(line);
@@ -564,7 +744,11 @@ internal static partial class DeviceProbeService
         bool supportsHdr = hdrFormats.Count > 0;
         if (supportsHdr && maxNits < 400) maxNits = 800;
 
-        string usbLabel = FormatUsbSpeedLabel(hostUsbSpeed, speed);
+        int effectiveWifiPhy = wifiRxMbps > 0 ? wifiRxMbps : wifiPhyMbps;
+        string wifiStandard = isWireless ? FormatWifiStandard(wifiStdRaw, wifiFreqMhz) : "";
+        string usbLabel = isWireless
+            ? FormatWirelessSpeedLabel(wifiStandard, effectiveWifiPhy, wifiFreqMhz)
+            : FormatUsbSpeedLabel(hostUsbSpeed, speed);
 
         return new DeviceProfile
         {
@@ -575,6 +759,10 @@ internal static partial class DeviceProbeService
             MonitorGuid = ProfileHelper.DeriveStableGuid(serial).ToString("D"),
             AndroidVersion = android,
             UsbSpeed = usbLabel,
+            IsWireless = isWireless,
+            WifiPhyMbps = effectiveWifiPhy,
+            WifiStandard = wifiStandard,
+            WifiFrequencyMhz = wifiFreqMhz,
             NativeWidth = landW,
             NativeHeight = landH,
             DensityDpi = dpi,
@@ -592,6 +780,33 @@ internal static partial class DeviceProbeService
             ClientApkVersionCode = apkVerCode,
             Resolutions = ProfileHelper.BuildResolutions(landW, landH)
         };
+    }
+
+    private static string FormatWifiStandard(string raw, int freqMhz)
+    {
+        string s = raw.Trim().ToLowerInvariant();
+        if (s is "11be" or "8" or "eht") return "Wi-Fi 7";
+        if (s is "11ax" or "6" or "he") return freqMhz >= 5925 ? "Wi-Fi 6E" : "Wi-Fi 6";
+        if (s is "11ac" or "5" or "vht") return "Wi-Fi 5";
+        if (s is "11n" or "4" or "ht") return "Wi-Fi 4";
+        if (s is "11a" or "11g" or "11b" or "1") return "Wi-Fi";
+        if (freqMhz >= 5925) return "Wi-Fi 6E/7";
+        return "Wi-Fi";
+    }
+
+    private static string FormatWirelessSpeedLabel(string wifiStandard, int phyMbps, int freqMhz)
+    {
+        string std = string.IsNullOrWhiteSpace(wifiStandard) ? "Wi-Fi" : wifiStandard;
+        string band = freqMhz >= 5925 ? "6GHz" : (freqMhz >= 4900 ? "5GHz" : (freqMhz >= 2400 ? "2.4GHz" : ""));
+        if (phyMbps > 0)
+        {
+            return string.IsNullOrEmpty(band)
+                ? $"无线 ADB · {std} ({phyMbps} Mbps PHY)"
+                : $"无线 ADB · {std} {band} ({phyMbps} Mbps PHY)";
+        }
+        return string.IsNullOrEmpty(band)
+            ? $"无线 ADB ({std})"
+            : $"无线 ADB · {std} {band}";
     }
 
     private static string FormatUsbSpeedLabel(Win32Interop.UsbConnectionSpeed hostSpeed, string androidUdcSpeed)

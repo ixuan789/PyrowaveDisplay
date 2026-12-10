@@ -185,7 +185,7 @@ typedef struct PwSessionConfig {
     uint8_t     has_gpu_luid;       /* 0=auto (primary display GPU), 1=use gpu_luid_* */
     uint32_t    gpu_luid_low;
     int32_t     gpu_luid_high;
-    uint16_t    audio_buffer_ms;    /* 0 = default 45 ms, clamped 15..300 ms */
+    uint16_t    audio_buffer_ms;    /* 0 = default 100 ms, clamped 15..200 ms */
     uint16_t    _pad_audio;
     uint32_t    _pad_end;
 } PwSessionConfig;

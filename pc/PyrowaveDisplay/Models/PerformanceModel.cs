@@ -24,7 +24,10 @@ public readonly record struct LoadEstimate(
     string BottleneckReason,
     double ReservedUsbMbps = 17.0,
     double VideoUsbCapMbps = 243.0,
-    bool CappedByUsbHeadroom = false);
+    bool CappedByUsbHeadroom = false,
+    bool ExceedsSafeBudget = false,
+    double LinkCapacityMbps = 260.0,
+    bool IsWireless = false);
 
 /// <summary>
 /// Fitted PyroWave bitrate, logarithmic manual slider mapping, and feasibility model.
@@ -34,21 +37,21 @@ public static class PerformanceModel
     public const double BaseBpp420Sdr = 0.58;
     public const double ReferencePixels1080p = 1920.0 * 1080.0;
     public const double MinManualMbps = 10.0;
-    public const double MaxManualMbps = 2000.0;
+    public const double MaxManualMbps = 3200.0;
 
-    // Reserved USB link headroom so video bursts never starve PWA1 audio (1.54 Mbps steady PCM + burst margin)
-    // or PWC1 input/control backchannel (~0.2-1 Mbps) on the shared ADB USB bulk pipe.
+    // Reserved link headroom so video bursts never starve PWA1 audio (1.54 Mbps steady PCM + burst margin)
+    // or PWC1 input/control backchannel (~0.2-1 Mbps) on the shared ADB transport (USB or Wi-Fi).
     public const double AudioReservedMbps = 16.0;
     public const double ControlReservedMbps = 1.0;
 
     public static double GetReservedUsbMbps(bool enableAudio) =>
         (enableAudio ? AudioReservedMbps : 0.0) + ControlReservedMbps;
 
-    public static double GetVideoUsbBudgetMbps(double usbMaxMbps, bool enableAudio)
+    public static double GetVideoUsbBudgetMbps(double linkMaxMbps, bool enableAudio)
     {
-        double effUsb = usbMaxMbps > 0 ? usbMaxMbps : 260.0;
+        double effLink = linkMaxMbps > 0 ? linkMaxMbps : 260.0;
         double reserved = GetReservedUsbMbps(enableAudio);
-        return Math.Max(MinManualMbps, effUsb - reserved);
+        return Math.Max(MinManualMbps, effLink - reserved);
     }
 
     // 8K 240Hz 4:2:0 SDR = 7680 * 4320 * 240 / 1e6 = 7962.624 MPix/s
@@ -86,12 +89,13 @@ public static class PerformanceModel
         bool hdr10,
         double hostMaxEqMPix,
         double clientMaxEqMPix,
-        double usbMaxMbps,
+        double linkMaxMbps,
         int inFlight = 2,
         bool manualBitrate = false,
         double bitrateOffsetPercent = 0.0,
         double manualBitrateMbps = 150.0,
-        bool enableAudio = true)
+        bool enableAudio = true,
+        bool isWireless = false)
     {
         double pixels = Math.Max(1.0, (double)width * height);
         int safeFps = Math.Max(1, fps);
@@ -100,20 +104,26 @@ public static class PerformanceModel
         double kChroma = chroma444 ? 1.45 : 1.00;
         double kHdr = hdr10 ? 1.20 : 1.00;
         double spatialFactor = Math.Pow(pixels / ReferencePixels1080p, -0.06);
-        double recMbps = Math.Clamp(BaseBpp420Sdr * rawMPix * spatialFactor * kChroma * kHdr, MinManualMbps, MaxManualMbps);
-
-        double requestedMbps = manualBitrate
-            ? Math.Clamp(manualBitrateMbps, MinManualMbps, MaxManualMbps)
-            : ApplyOffsetPercent(recMbps, bitrateOffsetPercent);
+        double rawRecMbps = Math.Clamp(BaseBpp420Sdr * rawMPix * spatialFactor * kChroma * kHdr, MinManualMbps, MaxManualMbps);
 
         double effHostMax = hostMaxEqMPix > 0 ? hostMaxEqMPix : 3600.0;
         double effClientMax = clientMaxEqMPix > 0 ? clientMaxEqMPix : 1400.0;
-        double effUsbMax = usbMaxMbps > 0 ? usbMaxMbps : 260.0;
-        double reservedUsbMbps = GetReservedUsbMbps(enableAudio);
-        double videoUsbCapMbps = GetVideoUsbBudgetMbps(effUsbMax, enableAudio);
+        double effLinkMax = linkMaxMbps > 0 ? linkMaxMbps : (isWireless ? 800.0 : 260.0);
+        double reservedMbps = GetReservedUsbMbps(enableAudio);
+        double videoLinkCapMbps = GetVideoUsbBudgetMbps(effLinkMax, enableAudio);
 
-        bool cappedByUsb = requestedMbps > videoUsbCapMbps + 0.5;
-        double effMbps = Math.Min(requestedMbps, videoUsbCapMbps);
+        // Recommended bitrate automatically leaves audio + control reserved bandwidth on the link.
+        double recMbps = Math.Min(rawRecMbps, videoLinkCapMbps);
+
+        double requestedMbps = manualBitrate
+            ? Math.Clamp(manualBitrateMbps, MinManualMbps, MaxManualMbps)
+            : ApplyOffsetPercent(rawRecMbps, bitrateOffsetPercent);
+
+        // Auto mode respects the safe link budget (reserving audio + control bandwidth);
+        // Manual mode honors the user's explicit bitrate (no artificial hard lock) while warning if it exceeds safe budget.
+        bool exceedsSafeBudget = requestedMbps > videoLinkCapMbps + 0.5;
+        bool cappedByLink = !manualBitrate && exceedsSafeBudget;
+        double effMbps = manualBitrate ? requestedMbps : Math.Min(requestedMbps, videoLinkCapMbps);
         double frameKiB = (effMbps * 1_000_000.0 / 8.0) / safeFps / 1024.0;
 
         double cChroma = chroma444 ? 1.35 : 1.00;
@@ -122,21 +132,21 @@ public static class PerformanceModel
 
         double hostPct = (eqMPix / effHostMax) * 100.0;
         double clientPct = (eqMPix / effClientMax) * 100.0;
-        double usbPct = (requestedMbps / videoUsbCapMbps) * 100.0;
+        double linkPct = (requestedMbps / videoLinkCapMbps) * 100.0;
 
         double frameBudgetMs = 1000.0 / safeFps;
         double encMs = frameBudgetMs * (eqMPix / effHostMax);
         double decMs = frameBudgetMs * (eqMPix / effClientMax);
-        double usbMs = frameBudgetMs * (effMbps / videoUsbCapMbps);
+        double linkMs = frameBudgetMs * (effMbps / videoLinkCapMbps);
         double estFrameMs = inFlight >= 2
-            ? Math.Max(encMs + 0.6, Math.Max(usbMs + 0.5, decMs + 0.8))
-            : (encMs + usbMs + decMs + 1.0);
+            ? Math.Max(encMs + 0.6, Math.Max(linkMs + 0.5, decMs + 0.8))
+            : (encMs + linkMs + decMs + 1.0);
         double timePct = (estFrameMs / frameBudgetMs) * 100.0;
 
         double peak = hostPct;
         string reason = "本机编码";
         if (clientPct > peak) { peak = clientPct; reason = "设备解码"; }
-        if (usbPct > peak) { peak = usbPct; reason = "USB 带宽"; }
+        if (linkPct > peak) { peak = linkPct; reason = isWireless ? "无线带宽" : "USB 带宽"; }
         if (timePct > peak) { peak = timePct; reason = inFlight <= 1 ? "出帧耗时 (建议 2 帧队列)" : "出帧耗时"; }
 
         FeasibilityLevel level = peak <= 80.0
@@ -145,14 +155,36 @@ public static class PerformanceModel
 
         return new LoadEstimate(
             rawMPix, eqMPix, recMbps, effMbps, frameKiB,
-            hostPct, clientPct, usbPct,
+            hostPct, clientPct, linkPct,
             estFrameMs, frameBudgetMs, level, reason,
-            reservedUsbMbps, videoUsbCapMbps, cappedByUsb);
+            reservedMbps, videoLinkCapMbps, cappedByLink, exceedsSafeBudget, effLinkMax, isWireless);
+    }
+
+    public static double EstimateLinkMbps(DeviceProfile dev)
+    {
+        if (dev.MeasuredLinkMbps >= 10.0)
+        {
+            return Math.Clamp(dev.MeasuredLinkMbps, MinManualMbps, MaxManualMbps);
+        }
+
+        if (dev.IsWireless)
+        {
+            if (dev.WifiPhyMbps > 0)
+            {
+                // Practical TCP/ADB goodput over Wi-Fi is typically ~55% of negotiated PHY rate.
+                return Math.Clamp(Math.Round(dev.WifiPhyMbps * 0.55), 40.0, MaxManualMbps);
+            }
+            return 800.0;
+        }
+
+        return EstimateUsbLinkMbps(dev.UsbSpeed);
     }
 
     public static double EstimateUsbLinkMbps(string usbSpeed)
     {
         if (string.IsNullOrEmpty(usbSpeed)) return 260.0;
+        if (usbSpeed.Contains("无线", StringComparison.OrdinalIgnoreCase) ||
+            usbSpeed.Contains("Wi-Fi", StringComparison.OrdinalIgnoreCase)) return 800.0;
         if (usbSpeed.Contains("3.2", StringComparison.OrdinalIgnoreCase) ||
             usbSpeed.Contains("super-speed-plus", StringComparison.OrdinalIgnoreCase)) return 3200.0;
         if (usbSpeed.Contains("3.", StringComparison.OrdinalIgnoreCase) ||

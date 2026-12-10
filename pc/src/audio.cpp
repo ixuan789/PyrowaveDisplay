@@ -161,7 +161,7 @@ void AudioStreamer::start(const std::string &host, uint16_t port, const std::str
 }
 
 void AudioStreamer::set_buffer_ms(uint16_t buffer_ms) {
-    uint16_t clamped = static_cast<uint16_t>(std::clamp<int>(buffer_ms > 0 ? buffer_ms : 45, 15, 300));
+    uint16_t clamped = static_cast<uint16_t>(std::clamp<int>(buffer_ms > 0 ? buffer_ms : 100, 15, 200));
     buffer_ms_.store(clamped, std::memory_order_release);
 }
 
@@ -264,7 +264,7 @@ void AudioStreamer::run_loop() {
         want.nAvgBytesPerSec = want.nSamplesPerSec * want.nBlockAlign;
 
         const uint16_t cur_buf_ms = buffer_ms_.load(std::memory_order_acquire);
-        const REFERENCE_TIME buf_dur = static_cast<REFERENCE_TIME>(std::clamp<int>(cur_buf_ms, 20, 100)) * 10000LL; // 100ns units
+        const REFERENCE_TIME buf_dur = static_cast<REFERENCE_TIME>(std::clamp<int>(cur_buf_ms, 15, 100)) * 10000LL; // 100ns units
         bool direct_pcm16 = false;
         uint32_t out_rate = 48000;
         uint16_t src_channels = 2;
@@ -520,8 +520,8 @@ void AudioStreamer::run_loop() {
             if (!broken && !drain_pcm.empty()) {
                 // Scale WASAPI backlog threshold dynamically with user-configured audio buffer.
                 const uint32_t cfg_ms = static_cast<uint32_t>(buffer_ms_.load(std::memory_order_acquire));
-                const uint32_t max_ms = std::max<uint32_t>(45u, cfg_ms * 2u);
-                const uint32_t keep_ms = std::max<uint32_t>(20u, cfg_ms);
+                const uint32_t max_ms = std::max<uint32_t>(30u, cfg_ms * 2u);
+                const uint32_t keep_ms = std::max<uint32_t>(15u, cfg_ms);
                 const size_t max_backlog_bytes = static_cast<size_t>(out_rate) * max_ms / 1000u * 4u;
                 const size_t keep_fresh_bytes = static_cast<size_t>(out_rate) * keep_ms / 1000u * 4u;
 

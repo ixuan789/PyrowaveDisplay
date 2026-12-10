@@ -27,17 +27,17 @@ internal sealed class DeviceViewModel : ObservableObject
     public static readonly string[] GammaLabels = ["标准 (sRGB / PQ)", "Gamma 2.2 (暗部校正)"];
     public static readonly string[] VddBackendLabels = ["自动", "SudoVDA", "Sunshine VDD"];
     public static readonly string[] InFlightLabels = ["1 帧", "2 帧"];
-    public static readonly ushort[] AudioBufferMsTable = [20, 30, 45, 65, 90, 120, 160, 220];
+    public static readonly ushort[] AudioBufferMsTable = [15, 25, 40, 65, 100, 130, 165, 200];
     public static readonly string[] AudioBufferLabels =
     [
-        "1 档 · 20 ms（极低延迟）",
-        "2 档 · 30 ms（低延迟）",
-        "3 档 · 45 ms（默认平衡）",
-        "4 档 · 65 ms（稳定）",
-        "5 档 · 90 ms（高抗抖动）",
-        "6 档 · 120 ms（强缓冲）",
-        "7 档 · 160 ms（超大缓冲）",
-        "8 档 · 220 ms（最大稳态）"
+        "1 档 · 15 ms（极低延迟）",
+        "2 档 · 25 ms（超低延迟）",
+        "3 档 · 40 ms（低延迟）",
+        "4 档 · 65 ms（较低延迟）",
+        "5 档 · 100 ms（默认平衡）",
+        "6 档 · 130 ms（稳定抗抖动）",
+        "7 档 · 165 ms（强缓冲）",
+        "8 档 · 200 ms（最大稳态）"
     ];
 
     private readonly MainViewModel _main;
@@ -56,7 +56,7 @@ internal sealed class DeviceViewModel : ObservableObject
     private string? _apkBannerNote;
     private bool _hasPendingChanges;
     private string _statusSubtitle = "";
-    private string _perfMonitorSummary = "连接后查看本机编码、USB 链路、设备解码延迟与实时码率曲线";
+    private string _perfMonitorSummary = "连接后查看本机编码、链路传输、设备解码延迟与实时码率曲线";
 
     private int _preferredDisplayModeIndex;
     private int _chromaIndex = 1; // 0 = 4:4:4 Full, 1 = 4:2:0 Full (default)
@@ -99,7 +99,24 @@ internal sealed class DeviceViewModel : ObservableObject
     public string Serial => Model.Serial;
     public string ShortTitle => Model.ShortTitle;
     public bool IsConnected => Model.IsConnected;
+    public bool IsWireless => Model.IsWireless;
     public bool SupportsHdr => Model.SupportsHdr;
+
+    public string LinkSpeedSummary
+    {
+        get
+        {
+            if (Model.MeasuredLinkMbps >= 10.0)
+            {
+                string prefix = Model.IsWireless
+                    ? (string.IsNullOrWhiteSpace(Model.WifiStandard) ? "无线 ADB" : $"无线 ADB · {Model.WifiStandard}")
+                    : (string.IsNullOrWhiteSpace(Model.UsbSpeed) ? "USB" : Model.UsbSpeed.Split('(')[0].Trim());
+                string rtt = Model.MeasuredLinkRttMs > 0 ? $" · RTT {Model.MeasuredLinkRttMs:0.0} ms" : "";
+                return $"{prefix} · 实测 {Model.MeasuredLinkMbps:0} Mbps{rtt}";
+            }
+            return Model.UsbSpeed;
+        }
+    }
 
     public bool IsPhoneFormFactor
     {
@@ -590,7 +607,7 @@ internal sealed class DeviceViewModel : ObservableObject
     public string BitrateModeButtonText => ManualBitrateMode ? "按推荐" : "自定义";
     public string BitrateModeTooltip => ManualBitrateMode
         ? "切换回按推荐值百分比偏移调节"
-        : "切换为 10–2000 Mbps 对数手动码率滑块";
+        : "切换为 10–3200 Mbps 对数手动码率滑块";
 
     public string BitrateSummary
     {
@@ -617,8 +634,8 @@ internal sealed class DeviceViewModel : ObservableObject
     }
 
     public string WizardButtonText => !Model.ClientApkInstalled
-        ? "安装客户端并引导"
-        : (Model.ClientApkVersionCode < DeviceProbeService.BundledApkVersionCode ? "更新客户端并引导" : "新设备向导");
+        ? "安装客户端并配置"
+        : (Model.ClientApkVersionCode < DeviceProbeService.BundledApkVersionCode ? "更新客户端并配置" : "配置向导");
 
     public string InputForwardingSummary
     {
@@ -830,22 +847,27 @@ internal sealed class DeviceViewModel : ObservableObject
         bool hdr = EnableHdr;
         int inFlight = InFlightIndex == 1 ? 2 : 1;
 
-        double usbMax = PerformanceModel.EstimateUsbLinkMbps(Model.UsbSpeed);
+        double linkMax = PerformanceModel.EstimateLinkMbps(Model);
         return PerformanceModel.Estimate(
             effW, effH, fps, c444, hdr,
-            _main.HostMaxEncodeEqMPix, Model.MaxDecodeEqMPix, usbMax,
+            _main.HostMaxEncodeEqMPix, Model.MaxDecodeEqMPix, linkMax,
             inFlight, Model.ManualBitrateMode, Model.BitrateOffsetPercent, Model.ManualBitrateMbps,
-            EnableAudio);
+            EnableAudio, Model.IsWireless);
     }
 
     public void RecalculateEstimate()
     {
         var est = ComputeEstimate();
+        string linkLabel = Model.IsWireless ? "无线" : "USB";
         string reserveTag = $"为{(EnableAudio ? "音频/控制" : "控制")}预留 {est.ReservedUsbMbps:0} Mbps";
 
         if (est.CappedByUsbHeadroom)
         {
-            BitrateSummary = $"USB 保护限速 {est.EffectiveBitrateMbps:0} Mbps（{reserveTag} · 约 {est.FrameBudgetKiB:0} KiB/帧）";
+            BitrateSummary = $"{linkLabel}链路推荐上限 {est.EffectiveBitrateMbps:0} Mbps（{reserveTag} · 约 {est.FrameBudgetKiB:0} KiB/帧）";
+        }
+        else if (Model.ManualBitrateMode && est.ExceedsSafeBudget)
+        {
+            BitrateSummary = $"自定义 {est.EffectiveBitrateMbps:0} Mbps（超出{linkLabel}安全余量 {est.VideoUsbCapMbps:0} Mbps，可能影响音频 · 约 {est.FrameBudgetKiB:0} KiB/帧）";
         }
         else if (Model.ManualBitrateMode)
         {
@@ -876,7 +898,7 @@ internal sealed class DeviceViewModel : ObservableObject
         var parts = new List<string>
         {
             $"预计 {est.EstimatedFrameMs:0.0} / {est.FrameBudgetMs:0.0} ms",
-            $"本机 {est.HostLoadPercent:0}% · USB {est.UsbLoadPercent:0}% · 设备 {est.ClientLoadPercent:0}%"
+            $"本机 {est.HostLoadPercent:0}% · {linkLabel} {est.UsbLoadPercent:0}% · 设备 {est.ClientLoadPercent:0}%"
         };
         if (est.Feasibility != FeasibilityLevel.Available)
         {
@@ -893,6 +915,8 @@ internal sealed class DeviceViewModel : ObservableObject
         OnPropertyChanged(nameof(ShortTitle));
         OnPropertyChanged(nameof(EditableDisplayName));
         OnPropertyChanged(nameof(IsConnected));
+        OnPropertyChanged(nameof(IsWireless));
+        OnPropertyChanged(nameof(LinkSpeedSummary));
         OnPropertyChanged(nameof(CanConnect));
         OnPropertyChanged(nameof(StatusTitle));
         OnPropertyChanged(nameof(SupportsHdr));
@@ -954,13 +978,13 @@ internal sealed class DeviceViewModel : ObservableObject
         IsTestPattern = false;
         HasPendingChanges = false;
         StatusSubtitle = overrideSubtitle ?? BuildIdleSubtitle();
-        PerfMonitorSummary = "连接后查看本机编码、USB 链路、设备解码延迟与实时码率曲线";
+        PerfMonitorSummary = "连接后查看本机编码、链路传输、设备解码延迟与实时码率曲线";
     }
 
     private string BuildIdleSubtitle()
     {
         int maxHz = Model.SupportedRefreshRates.Count > 0 ? Model.SupportedRefreshRates.Max() : 60;
-        return $"{Model.NativeWidth} × {Model.NativeHeight} · 最高 {maxHz} Hz · {Model.UsbSpeed}";
+        return $"{Model.NativeWidth} × {Model.NativeHeight} · 最高 {maxHz} Hz · {LinkSpeedSummary}";
     }
 
     public StreamLaunchOptions BuildLaunchOptions(string? audioDevice, bool testPattern, GpuAdapterItem? preferredGpu = null)
