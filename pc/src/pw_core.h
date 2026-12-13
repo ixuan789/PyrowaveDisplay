@@ -8,7 +8,7 @@
 #endif
 #define PW_CALL __cdecl
 
-#define PW_CORE_ABI_VERSION 3u
+#define PW_CORE_ABI_VERSION 4u
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,6 +50,12 @@ typedef enum PwVddBackend {
     PW_VDD_SUNSHINE = 1,
     PW_VDD_SUDOVDA  = 2
 } PwVddBackend;
+
+typedef enum PwSessionMode {
+    PW_SESSION_VIDEO             = 0, /* Extended virtual display or mirror primary */
+    PW_SESSION_AUDIO_ONLY        = 1, /* Headless 48kHz lossless audio (background/lock-screen) */
+    PW_SESSION_AUDIO_PERIPHERALS = 2  /* Headless audio + background/lock-screen peripheral grab */
+} PwSessionMode;
 
 /* ---- 1. Host capability probing ---- */
 
@@ -186,7 +192,8 @@ typedef struct PwSessionConfig {
     uint32_t    gpu_luid_low;
     int32_t     gpu_luid_high;
     uint16_t    audio_buffer_ms;    /* 0 = default 100 ms, clamped 15..200 ms */
-    uint16_t    _pad_audio;
+    uint8_t     session_mode;       /* PwSessionMode: 0=video, 1=audio-only, 2=audio+peripherals */
+    uint8_t     _pad_audio;
     uint32_t    _pad_end;
 } PwSessionConfig;
 

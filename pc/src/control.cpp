@@ -260,6 +260,10 @@ bool ControlClient::send_audio_buffer_ms(uint16_t buffer_ms, std::string &error_
     return send_frame(PWC1_MSG_SET_AUDIO_BUFFER, payload, sizeof(payload), error_out);
 }
 
+bool ControlClient::send_session_mode(uint8_t session_mode, std::string &error_out) {
+    return send_frame(PWC1_MSG_SET_SESSION_MODE, &session_mode, 1, error_out);
+}
+
 // Returns: 1 = ok, 0 = timeout (no data yet), -1 = closed/error/cancelled
 int ControlClient::recv_exact_poll(uint8_t *dst, size_t len, int timeout_ms, const volatile int32_t *cancel_flag) {
     size_t got = 0;

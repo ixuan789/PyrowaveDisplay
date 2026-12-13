@@ -39,6 +39,7 @@ final class ControlServer implements Runnable {
     private static final int MSG_SET_AUDIO_BUFFER = 0x06;
     private static final int MSG_LINK_BENCH_CTRL = 0x07;
     private static final int MSG_LINK_BENCH_DATA = 0x08;
+    private static final int MSG_SET_SESSION_MODE = 0x09;
 
     // Android -> PC
     private static final int MSG_TELEMETRY = 0x81;
@@ -62,9 +63,11 @@ final class ControlServer implements Runnable {
         void onSetExclusiveMode(int mode);
         void onSetColorConfig(int gamut, int gamma, int hdrMaxNits);
         void onSetAudioBufferMs(int bufferMs);
+        void onSetSessionMode(int sessionMode);
+        void onControlStateChanged(boolean connected);
     }
 
-    private final Listener listener;
+    private volatile Listener listener;
     private volatile boolean stopped;
     private volatile int inputMask;
     private volatile ArrayBlockingQueue<byte[]> activeQueue;
@@ -73,6 +76,14 @@ final class ControlServer implements Runnable {
 
     ControlServer(Listener listener) {
         this.listener = listener;
+    }
+
+    void setListener(Listener listener) {
+        this.listener = listener;
+    }
+
+    synchronized void resetClient() {
+        closeQuietly(client);
     }
 
     int getInputMask() {
@@ -207,6 +218,8 @@ final class ControlServer implements Runnable {
             throw new IOException("控制头应为 PWC1");
         }
         Log.i(TAG, "ControlServer client connected (PWC1)");
+        Listener lConn = listener;
+        if (lConn != null) lConn.onControlStateChanged(true);
 
         final byte[] benchDrainBuf = new byte[65536];
         long linkBenchStartNs = 0L;
@@ -299,6 +312,8 @@ final class ControlServer implements Runnable {
             sendQueue.offer(stopSentinel);
             writer.interrupt();
             try { writer.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            Listener lDisc = listener;
+            if (lDisc != null) lDisc.onControlStateChanged(false);
         }
     }
 
@@ -372,7 +387,21 @@ final class ControlServer implements Runnable {
                 if (bufferMs < 15) bufferMs = 15;
                 if (bufferMs > 200) bufferMs = 200;
                 Log.i(TAG, "Updated audioBufferMs=" + bufferMs);
-                if (listener != null) listener.onSetAudioBufferMs(bufferMs);
+                Listener l = listener;
+                if (l != null) l.onSetAudioBufferMs(bufferMs);
+                break;
+            }
+            case MSG_SET_SESSION_MODE: {
+                if (payload.length != 1) {
+                    Log.w(TAG, "SET_SESSION_MODE invalid length: " + payload.length);
+                    return;
+                }
+                int mode = payload[0] & 0xFF;
+                if (mode <= 2) {
+                    Log.i(TAG, "Updated sessionMode=" + mode);
+                    Listener l = listener;
+                    if (l != null) l.onSetSessionMode(mode);
+                }
                 break;
             }
             default:

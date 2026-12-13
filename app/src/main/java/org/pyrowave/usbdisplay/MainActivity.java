@@ -39,8 +39,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
     // Serializes decoder teardown and a new connection even when an Activity is recreated.
     private static final ExecutorService VIDEO = Executors.newSingleThreadExecutor();
-    private static final ExecutorService AUDIO = Executors.newSingleThreadExecutor();
-    private static final ExecutorService CONTROL = Executors.newSingleThreadExecutor();
 
     private FrameLayout screen;
     private SurfaceView picture;
@@ -51,8 +49,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private InputDispatcher inputDispatcher;
 
     private Receiver receiver;
-    private AudioReceiver audioReceiver;
-    private ControlServer controlServer;
 
     private boolean resumed;
     private boolean surfaceReady;
@@ -67,7 +63,6 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private boolean appliedWindowHdr;
     private int appliedWindowGamut;
     private int requestedGamut = 1;
-    private volatile int requestedAudioBufferMs = 100;
 
     private boolean vulkanProbed;
     private String vulkanInfo = "Vulkan: 探测中...";
@@ -75,6 +70,63 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     private volatile int exclusiveMode = 0; // 0=off, 1=App Layer 1, 2=Kernel Layer 2
     private boolean layer1Capable;
     private Toast activeToast;
+
+    private final AudioBridgeService.UiBridge audioUiBridge = new AudioBridgeService.UiBridge() {
+        @Override public void onServiceReady(ControlServer cs) {
+            runOnUiThread(() -> {
+                Receiver r = receiver;
+                if (r != null && cs != null) r.setControlServer(cs);
+            });
+        }
+
+        @Override public void onSetOrientation(int mode) {
+            runOnUiThread(() -> applyOrientationMode(mode));
+        }
+
+        @Override public void onSetExclusiveMode(int mode) {
+            runOnUiThread(() -> {
+                if (mode == 1) layer1Capable = true;
+                else if (mode == 2) layer1Capable = false;
+                applyExclusiveMode(mode, true);
+            });
+        }
+
+        @Override public void onSetColorConfig(int gamut, int gamma, int hdrMaxNits) {
+            Receiver r = receiver;
+            if (r != null) r.setColorConfig(gamut, gamma, hdrMaxNits);
+            else Decoder.setColorConfig(0, gamut, gamma, hdrMaxNits);
+            runOnUiThread(() -> {
+                requestedGamut = gamut;
+                if (streaming) updateWindowColorMode(streamIsHdr, requestedGamut);
+            });
+        }
+
+        @Override public void onSessionModeChanged(int sessionMode, boolean audioStreaming, boolean controlConnected) {
+            runOnUiThread(() -> {
+                if (!streaming) {
+                    status.setText(resolveIdleStatusText());
+                    if (overlay.getVisibility() == View.VISIBLE) {
+                        refreshDeviceInfo();
+                    }
+                }
+            });
+        }
+    };
+
+    private String resolveIdleStatusText() {
+        int sMode = AudioBridgeService.getSessionMode();
+        boolean active = AudioBridgeService.isAudioStreaming() || AudioBridgeService.isControlConnected();
+        if (sMode == 2 && active) {
+            return "音频与外设回传中\n可切至后台或锁屏继续播放与使用外设";
+        }
+        if (sMode == 1 && active) {
+            return "仅音频模式运行中\n可切至后台或锁屏继续播放无损音频";
+        }
+        if (reconnecting) {
+            return "正在请求主机重连...";
+        }
+        return Receiver.WAITING;
+    }
 
     @SuppressWarnings("deprecation")
     private void applyImmersive() {
@@ -110,8 +162,12 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         picture.setFocusable(true);
         picture.setFocusableInTouchMode(true);
         inputDispatcher = new InputDispatcher(picture, new InputDispatcher.Host() {
-            @Override public boolean isStreaming() { return streaming; }
-            @Override public ControlServer getControlServer() { return controlServer; }
+            @Override public boolean isStreaming() {
+                return streaming || AudioBridgeService.getSessionMode() == 2;
+            }
+            @Override public ControlServer getControlServer() {
+                return AudioBridgeService.getControlServer();
+            }
             @Override public int getExclusiveMode() { return exclusiveMode; }
             @Override public boolean isLayer1Capable() { return layer1Capable; }
             @Override public void onToggleLayer1Exclusive() {
@@ -172,12 +228,19 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
 
         screen.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
         screen.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, or, ob) -> {
-            fitPicture();
-            if (overlay.getVisibility() == View.VISIBLE) {
-                refreshDeviceInfo();
+            if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
+                fitPicture();
+                if (overlay.getVisibility() == View.VISIBLE) {
+                    overlay.post(this::refreshDeviceInfo);
+                }
             }
         });
         setContentView(screen);
+        boolean bgAudio = getIntent() != null && getIntent().getBooleanExtra("background_audio", false);
+        AudioBridgeService.ensureStarted(this, bgAudio);
+        if (bgAudio) {
+            moveTaskToBack(true);
+        }
         refreshDeviceInfo();
     }
 
@@ -236,8 +299,15 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             }
         }
         sb.append(vulkanInfo);
-        sb.append("\n音频通道: 48kHz 16-bit 无损立体声 (低延迟 AudioTrack · 端口 ").append(AudioReceiver.PORT).append(")");
+        if (AudioBridgeService.isAudioStreaming()) {
+            sb.append("\n音频通道: 播放中 · 48kHz 16-bit 无损立体声 (支持后台与锁屏)");
+        } else {
+            sb.append("\n音频通道: 48kHz 16-bit 无损立体声 (低延迟 AudioTrack · 端口 ").append(AudioReceiver.PORT).append(")");
+        }
         sb.append("\n控制通道: PWC1 遥测/输入回传/解码压测 · 端口 ").append(ControlServer.PORT);
+        if (AudioBridgeService.isControlConnected()) {
+            sb.append(" (已连接)");
+        }
         deviceInfo.setText(sb.toString());
     }
 
@@ -282,37 +352,11 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         Surface surface = picture.getHolder().getSurface();
         if (surface == null || !surface.isValid()) return;
 
-        if (controlServer == null) {
-            controlServer = new ControlServer(new ControlServer.Listener() {
-                @Override public void onSetOrientation(int mode) {
-                    runOnUiThread(() -> applyOrientationMode(mode));
-                }
-                @Override public void onSetExclusiveMode(int mode) {
-                    runOnUiThread(() -> {
-                        if (mode == 1) layer1Capable = true;
-                        else if (mode == 2) layer1Capable = false;
-                        applyExclusiveMode(mode, true);
-                    });
-                }
-                @Override public void onSetColorConfig(int gamut, int gamma, int hdrMaxNits) {
-                    Receiver r = receiver;
-                    if (r != null) r.setColorConfig(gamut, gamma, hdrMaxNits);
-                    else Decoder.setColorConfig(0, gamut, gamma, hdrMaxNits);
-                    runOnUiThread(() -> {
-                        requestedGamut = gamut;
-                        if (streaming) updateWindowColorMode(streamIsHdr, requestedGamut);
-                    });
-                }
-                @Override public void onSetAudioBufferMs(int bufferMs) {
-                    requestedAudioBufferMs = bufferMs;
-                    AudioReceiver ar = audioReceiver;
-                    if (ar != null) ar.setTargetBufferMs(bufferMs);
-                }
-            });
-            CONTROL.execute(controlServer);
-            if (receiver != null) {
-                receiver.setControlServer(controlServer);
-            }
+        AudioBridgeService.ensureStarted(this, false);
+        AudioBridgeService.attachUi(audioUiBridge);
+        ControlServer cs = AudioBridgeService.getControlServer();
+        if (receiver != null && cs != null) {
+            receiver.setControlServer(cs);
         }
 
         if (!vulkanProbed) {
@@ -330,9 +374,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         }
 
         if (receiver == null) {
-            if (!reconnecting) {
-                status.setText(Receiver.WAITING);
-            }
+            status.setText(resolveIdleStatusText());
             reconnectButton.setEnabled(!reconnecting);
             overlay.setVisibility(View.VISIBLE);
             streaming = false;
@@ -352,26 +394,22 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
                 }
                 updateWindowColorMode(streamIsHdr, streaming ? requestedGamut : 0);
                 if (!streaming) {
-                    status.setText(reconnecting && Receiver.WAITING.equals(text) ? "正在请求主机重连..." : text);
+                    status.setText(Receiver.WAITING.equals(text) ? resolveIdleStatusText() : text);
                 }
                 overlay.setVisibility(streaming ? View.GONE : View.VISIBLE);
                 if (!streaming) {
                     inputDispatcher.resetState();
-                    layer1Capable = false;
-                    applyExclusiveMode(0, false);
+                    if (AudioBridgeService.getSessionMode() != 2) {
+                        layer1Capable = false;
+                        applyExclusiveMode(0, false);
+                    }
                     refreshDeviceInfo();
                 } else if (exclusiveMode == 1) {
                     picture.requestFocus();
                     picture.requestPointerCapture();
                 }
-            }), controlServer);
+            }), cs);
             VIDEO.execute(receiver);
-        }
-
-        if (audioReceiver == null) {
-            audioReceiver = new AudioReceiver();
-            audioReceiver.setTargetBufferMs(requestedAudioBufferMs);
-            AUDIO.execute(audioReceiver);
         }
     }
 
@@ -384,12 +422,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         inputDispatcher.resetState();
 
         // Flush stale client sockets BEFORE signaling PC to reconnect so listening ports stay bound and ready.
-        AudioReceiver ar = audioReceiver;
+        AudioReceiver ar = AudioBridgeService.getAudioReceiver();
         if (ar != null && ar.isListening()) {
             ar.resetClient();
-        } else {
-            audioReceiver = null;
-            if (ar != null) ar.stop();
         }
 
         Receiver r = receiver;
@@ -400,11 +435,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (r != null) r.stop();
         }
 
-        ControlServer cs = controlServer;
-        boolean sent = (cs != null && cs.sendReconnectRequest());
-        if (!sent && cs != null) {
-            controlServer = null;
-            cs.stop();
+        ControlServer cs = AudioBridgeService.getControlServer();
+        if (cs != null) {
+            cs.sendReconnectRequest();
         }
 
         startIfReady();
@@ -413,7 +446,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
             if (reconnectSeq != seq || streaming) return;
             reconnecting = false;
             reconnectButton.setEnabled(true);
-            status.setText(Receiver.WAITING);
+            status.setText(resolveIdleStatusText());
         }, RECONNECT_TIMEOUT_MS);
     }
 
@@ -426,13 +459,9 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         layer1Capable = false;
         applyExclusiveMode(0, false);
 
-        AudioReceiver ar = audioReceiver;
-        audioReceiver = null;
-        if (ar != null) ar.stop();
-
-        ControlServer cs = controlServer;
-        controlServer = null;
-        if (cs != null) cs.stop();
+        // Detach UI from AudioBridgeService WITHOUT stopping AudioReceiver/ControlServer
+        // so background & lock-screen audio + peripheral forwarding continue uninterrupted.
+        AudioBridgeService.detachUi(audioUiBridge);
 
         Receiver r = receiver;
         receiver = null;

@@ -337,12 +337,15 @@ bool setup_adb_session(const std::wstring &adb_exe,
         return false;
     }
 
-    if (!forward_single_port(adb_exe, serial, target, port, error_out, cancel_flag)) {
+    if (port != 0 && !forward_single_port(adb_exe, serial, target, port, error_out, cancel_flag)) {
         return false;
     }
     if (audio_port != 0 && audio_port != port) {
         std::string audio_err;
-        forward_single_port(adb_exe, serial, target, audio_port, audio_err, cancel_flag);
+        if (!forward_single_port(adb_exe, serial, target, audio_port, audio_err, cancel_flag) && port == 0) {
+            error_out = audio_err;
+            return false;
+        }
     }
     if (control_port != 0 && control_port != port && control_port != audio_port) {
         std::string ctrl_err;

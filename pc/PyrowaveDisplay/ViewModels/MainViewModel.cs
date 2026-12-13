@@ -102,13 +102,27 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
     public DriverKind? InstallingDriver => _installingDriver;
     public bool IsAnyDriverInstalling => _installingDriver is not null;
 
+    public string SudoVdaBannerTitle => _hostEnv.SudoVdaPresent && !_hostEnv.SudoVdaOpenable
+        ? "SudoVDA 虚拟显示器驱动异常"
+        : "未安装 SudoVDA 虚拟显示器驱动";
+
+    public string SudoVdaActionLabel => _hostEnv.SudoVdaPresent && !_hostEnv.SudoVdaOpenable
+        ? "修复 SudoVDA"
+        : "安装 SudoVDA";
+
     public string SudoVdaBannerMessage
     {
         get
         {
             if (!string.IsNullOrEmpty(_sudoVdaBannerNote)) return _sudoVdaBannerNote;
             if (_hostEnv.SudoVdaPresent && !_hostEnv.SudoVdaOpenable)
-                return $"检测到 SudoVDA 驱动但当前无法打开（{_hostEnv.SudoVdaStatus}），请重新安装或修复；未就绪前副屏不可用，仅支持镜像主屏。";
+            {
+                if (_hostEnv.SudoVdaProblemCode == 43)
+                    return "检测到 SudoVDA 驱动已安装但因用户模式驱动崩溃已脱机（代码 43），点击右侧按钮可自动重启或修复；修复前仅支持镜像主屏。";
+                if (_hostEnv.SudoVdaProblemCode == 22)
+                    return "检测到 SudoVDA 驱动已在设备管理器中被禁用（代码 22），点击右侧按钮可自动启用；启用前仅支持镜像主屏。";
+                return $"检测到 SudoVDA 驱动已安装但当前无法打开（{_hostEnv.SudoVdaStatus}），点击右侧按钮可自动重启或修复；未就绪前仅支持镜像主屏。";
+            }
             return "未安装 SudoVDA 虚拟显示器驱动，扩展副屏功能不可用，设备仅支持镜像主屏。建议立即安装以解锁独立副屏。";
         }
     }
@@ -224,6 +238,8 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(ShowVirtualPtpWarningBanner));
         OnPropertyChanged(nameof(InstallingDriver));
         OnPropertyChanged(nameof(IsAnyDriverInstalling));
+        OnPropertyChanged(nameof(SudoVdaBannerTitle));
+        OnPropertyChanged(nameof(SudoVdaActionLabel));
         OnPropertyChanged(nameof(SudoVdaBannerMessage));
         OnPropertyChanged(nameof(SteamAudioBannerMessage));
         OnPropertyChanged(nameof(VirtualPtpBannerMessage));
@@ -399,8 +415,18 @@ internal sealed class MainViewModel : ObservableObject, IDisposable
             _streamingSerial = dev.Serial;
             dev.SetStreamingStartedState(testPattern);
             TelemetryResetRequested?.Invoke(dev);
-            TrayTooltip = $"PyrowaveDisplay · 投屏中 ({dev.ShortTitle})";
-            Settings.AppendLog($"已启动投屏：{dev.ShortTitle} ({opt.Width}×{opt.Height} @ {opt.Fps} Hz)");
+            TrayTooltip = opt.SessionMode switch
+            {
+                PwSessionMode.AudioOnly => $"PyrowaveDisplay · 仅音频 ({dev.ShortTitle})",
+                PwSessionMode.AudioPeripherals => $"PyrowaveDisplay · 音频与外设 ({dev.ShortTitle})",
+                _ => $"PyrowaveDisplay · 投屏中 ({dev.ShortTitle})"
+            };
+            Settings.AppendLog(opt.SessionMode switch
+            {
+                PwSessionMode.AudioOnly => $"已启动仅音频模式：{dev.ShortTitle} (48 kHz 无损 · 后台/锁屏)",
+                PwSessionMode.AudioPeripherals => $"已启动音频与外设回传：{dev.ShortTitle} (48 kHz 无损 + 后台外设独占)",
+                _ => $"已启动投屏：{dev.ShortTitle} ({opt.Width}×{opt.Height} @ {opt.Fps} Hz)"
+            });
         }
         else
         {

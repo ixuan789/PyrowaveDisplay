@@ -412,6 +412,8 @@ internal sealed class MainWindow : Window
             or nameof(MainViewModel.ShowVirtualPtpWarningBanner)
             or nameof(MainViewModel.InstallingDriver)
             or nameof(MainViewModel.IsAnyDriverInstalling)
+            or nameof(MainViewModel.SudoVdaBannerTitle)
+            or nameof(MainViewModel.SudoVdaActionLabel)
             or nameof(MainViewModel.SudoVdaBannerMessage)
             or nameof(MainViewModel.SteamAudioBannerMessage)
             or nameof(MainViewModel.VirtualPtpBannerMessage)
@@ -515,6 +517,7 @@ internal sealed class MainWindow : Window
             bool showPtp = _vm.ShowVirtualPtpWarningBanner;
             bool showUpdate = _vm.ShowUpdateBanner;
 
+            _sudoVdaBanner.Title = _vm.SudoVdaBannerTitle;
             _sudoVdaBanner.Message = _vm.SudoVdaBannerMessage;
             _sudoVdaBanner.IsOpen = showSudo;
             _sudoVdaBanner.Visibility = showSudo ? Visibility.Visible : Visibility.Collapsed;
@@ -537,7 +540,9 @@ internal sealed class MainWindow : Window
 
             _installSudoVdaBtn.IsEnabled = !anyBusy;
             AppTheme.SetUacButtonContent(_installSudoVdaBtn,
-                installing == DriverKind.SudoVda ? "正在安装..." : "安装 SudoVDA",
+                installing == DriverKind.SudoVda
+                    ? (_vm.HostEnv.SudoVdaPresent ? "正在修复..." : "正在安装...")
+                    : _vm.SudoVdaActionLabel,
                 isBusy: installing == DriverKind.SudoVda);
 
             _installSteamAudioBtn.IsEnabled = !anyBusy;
@@ -1044,36 +1049,49 @@ internal sealed class MainWindow : Window
         bool suppressModeSelection = false;
         var modeCombo = AppTheme.CreateComboBox(DeviceViewModel.DisplayModeLabels);
         modeCombo.SelectedIndex = dev.DisplayModeIndex;
-        modeCombo.IsEnabled = dev.CanUseVirtualDisplay;
-        ToolTipService.SetToolTip(modeCombo, dev.CanUseVirtualDisplay ? null : "未安装 SudoVDA 驱动，请通过顶部提示横幅安装后解锁扩展副屏");
+        modeCombo.IsEnabled = true;
+        ToolTipService.SetToolTip(modeCombo, dev.CanUseVirtualDisplay ? null : "SudoVDA 未就绪（扩展副屏不可用），仍可选择镜像主屏、仅音频或音频与外设回传");
         modeCombo.SelectionChanged += (_, _) =>
         {
             if (suppressModeSelection) return;
             dev.DisplayModeIndex = modeCombo.SelectedIndex;
+            if (modeCombo.SelectedIndex != dev.DisplayModeIndex)
+            {
+                suppressModeSelection = true;
+                modeCombo.SelectedIndex = dev.DisplayModeIndex;
+                suppressModeSelection = false;
+            }
         };
         page.Children.Add(AppTheme.CreateSettingsCard(Symbol.SlideShow, "显示模式", dev.DisplayModeDescription, modeCombo, out var modeDesc));
 
         var resCombo = AppTheme.CreateComboBox(dev.ResolutionItems.ToArray());
         if (dev.SelectedResolutionIndex >= 0 && dev.SelectedResolutionIndex < resCombo.Items.Count)
             resCombo.SelectedIndex = dev.SelectedResolutionIndex;
+        resCombo.IsEnabled = dev.CanSelectVideoOptions;
         resCombo.SelectionChanged += (_, _) => dev.SelectedResolutionIndex = Math.Max(0, resCombo.SelectedIndex);
         page.Children.Add(AppTheme.CreateSettingsCard(Symbol.FullScreen, "分辨率", "原生点对点分辨率，含同比例缩放与常见比例", resCombo));
 
         var fpsCombo = AppTheme.CreateComboBox(dev.RefreshRateItems.ToArray());
         if (dev.SelectedRefreshIndex >= 0 && dev.SelectedRefreshIndex < fpsCombo.Items.Count)
             fpsCombo.SelectedIndex = dev.SelectedRefreshIndex;
+        fpsCombo.IsEnabled = dev.CanSelectVideoOptions;
         fpsCombo.SelectionChanged += (_, _) => dev.SelectedRefreshIndex = Math.Max(0, fpsCombo.SelectedIndex);
         page.Children.Add(AppTheme.CreateSettingsCard(Symbol.Sync, "刷新率", dev.RefreshRateHint, fpsCombo));
 
         // Section: 色彩与音频
         page.Children.Add(AppTheme.CreateSectionHeader("色彩与音频"));
 
-        var hdrToggle = AppTheme.CreateToggle(isOn: dev.EnableHdr, isEnabled: dev.SupportsHdr);
+        var hdrToggle = AppTheme.CreateToggle(isOn: dev.EnableHdr, isEnabled: dev.SupportsHdr && dev.CanSelectVideoOptions);
         hdrToggle.Toggled += (_, _) => dev.EnableHdr = hdrToggle.IsOn;
         page.Children.Add(AppTheme.CreateSettingsCard(Symbol.OutlineStar, "HDR10", dev.HdrHint, hdrToggle));
 
-        var audioToggle = AppTheme.CreateToggle(isOn: dev.EnableAudio);
-        audioToggle.Toggled += (_, _) => dev.EnableAudio = audioToggle.IsOn;
+        bool suppressAudioToggle = false;
+        var audioToggle = AppTheme.CreateToggle(isOn: dev.IsHeadlessAudioMode || dev.EnableAudio, isEnabled: !dev.IsHeadlessAudioMode);
+        audioToggle.Toggled += (_, _) =>
+        {
+            if (suppressAudioToggle) return;
+            dev.EnableAudio = audioToggle.IsOn;
+        };
         page.Children.Add(AppTheme.CreateSettingsCard(Symbol.Volume, "同步音频", "传输 48 kHz 16-bit 无损立体声至设备", audioToggle));
 
         bool suppressBitrateSlider = false;
@@ -1082,14 +1100,16 @@ internal sealed class MainWindow : Window
             Width = 148,
             StepFrequency = 5,
             VerticalAlignment = VerticalAlignment.Center,
-            IsThumbToolTipEnabled = false
+            IsThumbToolTipEnabled = false,
+            IsEnabled = dev.CanSelectVideoOptions
         };
         var bitrateModeBtn = new Button
         {
             Width = 64,
             Padding = new Thickness(6, 5, 6, 6),
             FontSize = 12,
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center,
+            IsEnabled = dev.CanSelectVideoOptions
         };
         var unbindBitrateMode = BindCommand(bitrateModeBtn, dev.ToggleBitrateModeCommand);
 
@@ -1310,15 +1330,26 @@ internal sealed class MainWindow : Window
                     break;
                 case nameof(DeviceViewModel.CanUseVirtualDisplay):
                 case nameof(DeviceViewModel.DisplayModeIndex):
+                case nameof(DeviceViewModel.IsHeadlessAudioMode):
+                case nameof(DeviceViewModel.CanSelectVideoOptions):
                 case nameof(DeviceViewModel.DisplayModeDescription):
                     suppressModeSelection = true;
-                    modeCombo.IsEnabled = dev.CanUseVirtualDisplay;
+                    modeCombo.IsEnabled = true;
                     if (modeCombo.SelectedIndex != dev.DisplayModeIndex)
                         modeCombo.SelectedIndex = dev.DisplayModeIndex;
                     modeDesc.Text = dev.DisplayModeDescription;
-                    ToolTipService.SetToolTip(modeCombo, dev.CanUseVirtualDisplay ? null : "未安装 SudoVDA 驱动，请通过顶部提示横幅安装后解锁扩展副屏");
-                    vddCombo.IsEnabled = dev.CanUseVirtualDisplay;
+                    ToolTipService.SetToolTip(modeCombo, dev.CanUseVirtualDisplay ? null : "SudoVDA 未就绪（扩展副屏不可用），仍可选择镜像主屏、仅音频或音频与外设回传");
+                    vddCombo.IsEnabled = dev.CanUseVirtualDisplay && dev.CanSelectVideoOptions;
                     ToolTipService.SetToolTip(vddCombo, dev.CanUseVirtualDisplay ? null : "未安装 SudoVDA 驱动，扩展副屏功能不可用");
+                    resCombo.IsEnabled = dev.CanSelectVideoOptions;
+                    fpsCombo.IsEnabled = dev.CanSelectVideoOptions;
+                    hdrToggle.IsEnabled = dev.SupportsHdr && dev.CanSelectVideoOptions;
+                    bitrateSlider.IsEnabled = dev.CanSelectVideoOptions;
+                    bitrateModeBtn.IsEnabled = dev.CanSelectVideoOptions;
+                    suppressAudioToggle = true;
+                    audioToggle.IsOn = dev.IsHeadlessAudioMode || dev.EnableAudio;
+                    audioToggle.IsEnabled = !dev.IsHeadlessAudioMode;
+                    suppressAudioToggle = false;
                     suppressModeSelection = false;
                     break;
                 case nameof(DeviceViewModel.SelectedResolutionIndex):

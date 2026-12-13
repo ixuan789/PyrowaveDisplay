@@ -65,6 +65,8 @@ public sealed class DeviceProfile
     public double ManualBitrateMbps { get; set; } = 150.0;  // 10 .. 2000 (log slider)
     public int SelectedResolutionIndex { get; set; } = 0;
     public int SelectedRefreshHz { get; set; } = 0;
+    // 0=Extended virtual display, 1=Mirror primary, 2=Audio-only (background), 3=Audio + peripherals (background)
+    public int DisplayModeIndex { get; set; } = 0;
     // UI/profile index: 0=Auto, 1=Landscape (0°), 2=Landscape flipped (180°), 3=Portrait (90°), 4=Portrait flipped (270°)
     public int OrientationMode { get; set; } = 0;
 
@@ -208,6 +210,7 @@ public sealed class HostEnvironmentInfo
     public bool SudoVdaPresent { get; set; }
     public bool SudoVdaOpenable { get; set; }
     public uint SudoVdaError { get; set; }
+    public uint SudoVdaProblemCode { get; set; }
     public bool SudoVdaReady => CoreDllAvailable && SudoVdaPresent && SudoVdaOpenable;
     public string SudoVdaStatus { get; set; } = "未检测";
     public bool SteamAudioInstalled { get; set; }

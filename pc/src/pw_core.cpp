@@ -174,6 +174,7 @@ struct SessionOptions {
     bool has_gpu_luid = false;
     LUID gpu_luid{};
     uint16_t audio_buffer_ms = 100;
+    uint8_t session_mode = PW_SESSION_VIDEO;
 };
 
 void compute_virtual_size(const SessionOptions &opt, int dev_w, int dev_h, int &vdd_w, int &vdd_h) {
@@ -442,6 +443,11 @@ struct PwSession {
         };
 
         set_state(PW_STATE_STARTING, PW_OK, "正在初始化会话...");
+
+        if (opt_.session_mode == PW_SESSION_AUDIO_ONLY || opt_.session_mode == PW_SESSION_AUDIO_PERIPHERALS) {
+            run_headless_audio_session(sub_logger);
+            return;
+        }
 
         auto initial_displays = usbdisplay::enumerate_displays();
         auto gpu_adapters = usbdisplay::enumerate_gpu_adapters();
@@ -1019,6 +1025,7 @@ struct PwSession {
                         dirty_audio_buffer_ = false;
                     }
                     std::string send_err;
+                    control_client.send_session_mode(PW_SESSION_VIDEO, send_err);
                     control_client.send_orientation(cur_orient, send_err);
                     control_client.send_color_config(cur_gamut, cur_gamma, cur_nits, send_err);
                     control_client.send_audio_buffer_ms(cur_audio_ms, send_err);
@@ -1464,6 +1471,265 @@ struct PwSession {
         }
         running_.store(false, std::memory_order_release);
     }
+
+    // Headless Audio-Only / Audio + Peripherals session (zero GPU capture/encode, zero VDD).
+    void run_headless_audio_session(const usbdisplay::LogFn &sub_logger) {
+        const bool with_peripherals = (opt_.session_mode == PW_SESSION_AUDIO_PERIPHERALS);
+        const uint16_t audio_port = static_cast<uint16_t>(opt_.port + 1);
+        const uint16_t control_port = static_cast<uint16_t>(opt_.port + 2);
+
+        log(PW_LOG_INFO, with_peripherals
+                             ? "启动无画面模式：音频与外设回传（后台/锁屏音频 + 内核级键鼠/触控板独占）..."
+                             : "启动无画面模式：仅音频传输（48 kHz 16-bit 无损立体声，支持后台与锁屏播放）...");
+
+        usbdisplay::AudioStreamer audio_streamer;
+        usbdisplay::InputInjector input_injector;
+        input_injector.set_log_callback(sub_logger);
+
+        // Set primary display rect for any fallback absolute mouse events.
+        auto displays = usbdisplay::enumerate_displays();
+        if (!displays.empty()) {
+            const auto &d = displays[0];
+            RECT r{d.left, d.top, d.left + d.width, d.top + d.height};
+            input_injector.set_target_rect(r);
+        }
+
+        bool has_disconnect_timer = true;
+        auto disconnect_since = Clock::now();
+        bool ever_connected = false;
+        bool timed_out_disconnect = false;
+
+        auto check_disconnect_timeout = [&]() -> bool {
+            if (!has_disconnect_timer) return false;
+            double secs = std::chrono::duration<double>(Clock::now() - disconnect_since).count();
+            if (secs >= 10.0) {
+                log(PW_LOG_WARN, "设备超过 10 秒无响应或已断开，自动结束会话。");
+                timed_out_disconnect = true;
+                stop_flag_.store(true, std::memory_order_release);
+                return true;
+            }
+            return false;
+        };
+
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            if (check_disconnect_timeout()) break;
+
+            set_state(ever_connected ? PW_STATE_RECONNECTING : PW_STATE_CONNECTING,
+                      PW_OK,
+                      ever_connected ? "正在重连设备音频服务..." : "正在连接设备音频服务...");
+
+            std::string err;
+            if (opt_.use_adb) {
+                if (!usbdisplay::setup_adb_session(
+                        opt_.adb_exe, opt_.serial, 0, audio_port, control_port, false, err, &stop_flag_)) {
+                    if (!stop_flag_.load(std::memory_order_acquire)) {
+                        if (!has_disconnect_timer) {
+                            has_disconnect_timer = true;
+                            disconnect_since = Clock::now();
+                        }
+                        log(PW_LOG_WARN, "等待 ADB 设备: " + err);
+                        sleep_ms(800);
+                    }
+                    continue;
+                }
+            }
+            if (stop_flag_.load(std::memory_order_acquire)) break;
+
+            uint16_t cur_audio_ms = 100;
+            uint8_t cur_mask = 0;
+            {
+                std::lock_guard<std::mutex> hlk(hot_mu_);
+                cur_audio_ms = live_audio_buffer_ms_;
+                cur_mask = with_peripherals ? static_cast<uint8_t>(live_input_mask_ & 0x1Cu) : 0u;
+                dirty_audio_buffer_ = false;
+                dirty_input_mask_ = false;
+            }
+
+            audio_streamer.start(opt_.host, audio_port, opt_.audio_device, sub_logger, cur_audio_ms);
+
+            usbdisplay::ControlClient control_client;
+            usbdisplay::EvdevGrabber evdev_grabber;
+            uint8_t active_exclusive_mode = 0;
+
+            auto apply_peripheral_mask = [&](uint8_t mask) {
+                uint8_t eff_mask = with_peripherals ? static_cast<uint8_t>(mask & 0x1Cu) : 0u;
+                std::string send_err;
+                if (control_client.is_connected()) {
+                    control_client.send_input_mask(eff_mask, send_err);
+                }
+                if (with_peripherals && (eff_mask & 0x0Cu) != 0) {
+                    if (opt_.use_adb) {
+                        // Bit 0x80 enables hotplug watch mode in pw-input-grab so Bluetooth/USB
+                        // keyboard/mouse/trackpad can connect, sleep, or wake while in background/lock-screen.
+                        std::string grab_reason;
+                        if (evdev_grabber.start(opt_.adb_exe, opt_.serial,
+                                                static_cast<uint8_t>(eff_mask | 0x80u),
+                                                &input_injector, &control_client, grab_reason,
+                                                opt_.pw_input_grab_path, &stop_flag_, sub_logger)) {
+                            active_exclusive_mode = 2;
+                            if (control_client.is_connected()) control_client.send_exclusive_mode(2, send_err);
+                            log(PW_LOG_INFO, "[input] 后台外设内核级独占已启用 (" + grab_reason + ")");
+                        } else {
+                            active_exclusive_mode = 1;
+                            if (control_client.is_connected()) control_client.send_exclusive_mode(1, send_err);
+                            log(PW_LOG_WARN, "[input] 内核级外设独占不可用 (" + grab_reason + ")，打开客户端前台窗口可使用应用级回传");
+                        }
+                    } else {
+                        active_exclusive_mode = 1;
+                        if (control_client.is_connected()) control_client.send_exclusive_mode(1, send_err);
+                    }
+                } else {
+                    evdev_grabber.stop();
+                    active_exclusive_mode = 0;
+                    if (control_client.is_connected()) control_client.send_exclusive_mode(0, send_err);
+                }
+            };
+
+            // Wait up to 4s for either audio stream or PWC1 control channel to come online.
+            bool connected = false;
+            auto conn_deadline = Clock::now() + std::chrono::seconds(4);
+            while (!stop_flag_.load(std::memory_order_acquire) && !check_disconnect_timeout() && Clock::now() < conn_deadline) {
+                if (!control_client.is_connected()) {
+                    std::string ctrl_err;
+                    if (control_client.connect(opt_.host, control_port, 1200, ctrl_err, &stop_flag_)) {
+                        std::string send_err;
+                        control_client.send_session_mode(opt_.session_mode, send_err);
+                        control_client.send_audio_buffer_ms(cur_audio_ms, send_err);
+                        control_client.start_reader(&input_injector);
+                    }
+                }
+                if (audio_streamer.is_streaming() || control_client.is_connected()) {
+                    connected = true;
+                    break;
+                }
+                sleep_ms(200);
+            }
+
+            if (stop_flag_.load(std::memory_order_acquire) || check_disconnect_timeout()) {
+                evdev_grabber.stop();
+                control_client.close();
+                audio_streamer.stop();
+                break;
+            }
+
+            if (!connected) {
+                if (!has_disconnect_timer) {
+                    has_disconnect_timer = true;
+                    disconnect_since = Clock::now();
+                }
+                audio_streamer.stop();
+                control_client.close();
+                log(PW_LOG_WARN, "无法连上设备后台音频服务，重试...");
+                sleep_ms(400);
+                continue;
+            }
+
+            has_disconnect_timer = false;
+            ever_connected = true;
+            apply_peripheral_mask(cur_mask);
+
+            set_state(PW_STATE_STREAMING, PW_OK,
+                      with_peripherals ? "正在音频与外设回传" : "正在传输无损音频");
+
+            auto last_tel = Clock::now();
+            bool lost_link = false;
+            while (!stop_flag_.load(std::memory_order_acquire)) {
+                // Apply hot-updates (audio buffer & peripheral mask)
+                bool do_audio_buf = false, do_mask = false;
+                uint16_t next_audio_ms = 100;
+                uint8_t next_mask = 0;
+                {
+                    std::lock_guard<std::mutex> hlk(hot_mu_);
+                    if (dirty_audio_buffer_) {
+                        do_audio_buf = true;
+                        next_audio_ms = live_audio_buffer_ms_;
+                        dirty_audio_buffer_ = false;
+                    }
+                    if (dirty_input_mask_) {
+                        do_mask = true;
+                        next_mask = live_input_mask_;
+                        dirty_input_mask_ = false;
+                    }
+                }
+                if (do_audio_buf) {
+                    audio_streamer.set_buffer_ms(next_audio_ms);
+                    if (control_client.is_connected()) {
+                        std::string send_err;
+                        control_client.send_audio_buffer_ms(next_audio_ms, send_err);
+                    }
+                }
+                if (do_mask) {
+                    apply_peripheral_mask(next_mask);
+                }
+
+                if (control_client.take_reconnect_request()) {
+                    log(PW_LOG_INFO, "收到设备主动重连/断开请求...");
+                    lost_link = true;
+                    break;
+                }
+
+                bool audio_ok = audio_streamer.is_streaming();
+                bool ctrl_ok = control_client.is_connected();
+                if (!audio_ok && !ctrl_ok) {
+                    log(PW_LOG_WARN, "音频与控制通道均已断开，准备重连...");
+                    lost_link = true;
+                    break;
+                }
+                if (control_client.was_connected() && !ctrl_ok) {
+                    log(PW_LOG_WARN, "控制通道已断开（设备端可能已停止或断开连接），准备重连...");
+                    lost_link = true;
+                    break;
+                }
+
+                auto now = Clock::now();
+                if (std::chrono::duration<double>(now - last_tel).count() >= 0.5) {
+                    last_tel = now;
+                    if (cbs_.on_telemetry) {
+                        PwTelemetry tel{};
+                        tel.struct_size = sizeof(PwTelemetry);
+                        tel.exclusive_mode = evdev_grabber.active() ? 2u : active_exclusive_mode;
+                        tel.mbps = audio_ok ? 1.54 : 0.0;
+                        cbs_.on_telemetry(&tel, cbs_.user_data);
+                    }
+                }
+
+                sleep_ms(100);
+            }
+
+            evdev_grabber.stop();
+            if (control_client.is_connected()) {
+                std::string send_err;
+                control_client.send_exclusive_mode(0, send_err);
+                control_client.send_session_mode(PW_SESSION_VIDEO, send_err);
+            }
+            control_client.close();
+            audio_streamer.stop();
+            input_injector.reset_all();
+
+            if (!stop_flag_.load(std::memory_order_acquire) && lost_link) {
+                if (!has_disconnect_timer) {
+                    has_disconnect_timer = true;
+                    disconnect_since = Clock::now();
+                }
+                if (!check_disconnect_timeout()) {
+                    sleep_ms(500);
+                }
+            }
+        }
+
+        audio_streamer.stop();
+        input_injector.reset_all();
+        log(PW_LOG_INFO, "已停止无画面音频会话。");
+
+        if (state_.load(std::memory_order_acquire) != PW_STATE_ERROR) {
+            if (timed_out_disconnect) {
+                set_state(PW_STATE_STOPPED, PW_ERR_NOT_CONNECTED, "设备超过 10 秒无响应或已断开");
+            } else {
+                set_state(PW_STATE_STOPPED, PW_OK, "已断开连接");
+            }
+        }
+        running_.store(false, std::memory_order_release);
+    }
 };
 
 // ============================================================================
@@ -1614,6 +1880,7 @@ PW_CORE_API PwSessionHandle PW_CALL pw_session_create(const PwSessionConfig *cfg
     opt.audio_buffer_ms = cfg->audio_buffer_ms != 0
                               ? static_cast<uint16_t>(std::clamp<int>(cfg->audio_buffer_ms, 15, 200))
                               : 100u;
+    opt.session_mode = cfg->session_mode <= PW_SESSION_AUDIO_PERIPHERALS ? cfg->session_mode : PW_SESSION_VIDEO;
 
     return new PwSession(opt, local_cbs);
 }

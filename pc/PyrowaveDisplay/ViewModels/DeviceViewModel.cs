@@ -21,7 +21,7 @@ internal sealed class DeviceViewModel : ObservableObject
         "竖屏倒置 (270°)"
     ];
 
-    public static readonly string[] DisplayModeLabels = ["扩展副屏", "镜像主屏"];
+    public static readonly string[] DisplayModeLabels = ["扩展副屏", "镜像主屏", "仅音频", "音频与外设回传"];
     public static readonly string[] ChromaLabels = ["4:4:4 Full", "4:2:0 Full"];
     public static readonly string[] ColorGamutLabels = ["标准 (sRGB / BT.709)", "广色域 (P3 / BT.2020)"];
     public static readonly string[] GammaLabels = ["标准 (sRGB / PQ)", "Gamma 2.2 (暗部校正)"];
@@ -58,7 +58,6 @@ internal sealed class DeviceViewModel : ObservableObject
     private string _statusSubtitle = "";
     private string _perfMonitorSummary = "连接后查看本机编码、链路传输、设备解码延迟与实时码率曲线";
 
-    private int _preferredDisplayModeIndex;
     private int _chromaIndex = 1; // 0 = 4:4:4 Full, 1 = 4:2:0 Full (default)
     private int _vddBackendIndex;
     private int _inFlightIndex = 1;
@@ -83,7 +82,7 @@ internal sealed class DeviceViewModel : ObservableObject
             HasPendingChanges = false;
             await _main.StartStreamingAsync(this, testPattern: false);
         }, () => IsConnected && !IsBusy && !IsInstallingApk);
-        _toggleBitrateModeCommand = new RelayCommand(ToggleBitrateMode);
+        _toggleBitrateModeCommand = new RelayCommand(ToggleBitrateMode, () => CanSelectVideoOptions);
         _sendTestPatternCommand = new AsyncRelayCommand(async () =>
         {
             _main.Settings.AppendLog($"发送校准测试图 -> {ShortTitle}");
@@ -341,7 +340,13 @@ internal sealed class DeviceViewModel : ObservableObject
             if (IsInstallingApk) return "正在安装客户端...";
             if (IsBusy && !IsStreaming) return "正在连接...";
             if (!IsConnected) return "未连接";
-            if (IsStreaming) return IsTestPattern ? "正在输出测试图" : "正在投屏";
+            if (IsStreaming)
+            {
+                if (IsTestPattern) return "正在输出测试图";
+                if (IsAudioOnlyMode) return "正在音频传输";
+                if (IsAudioAndPeripheralsMode) return "正在音频与外设回传";
+                return "正在投屏";
+            }
             return "已就绪";
         }
     }
@@ -367,10 +372,24 @@ internal sealed class DeviceViewModel : ObservableObject
     }
 
     public bool CanUseVirtualDisplay => _main.IsSudoVdaReady;
+    public bool IsAudioOnlyMode => DisplayModeIndex == 2;
+    public bool IsAudioAndPeripheralsMode => DisplayModeIndex == 3;
+    public bool IsHeadlessAudioMode => DisplayModeIndex is 2 or 3;
+    public bool CanSelectVideoOptions => !IsHeadlessAudioMode;
 
-    public string DisplayModeDescription => CanUseVirtualDisplay
-        ? "作为独立扩展显示器或镜像当前主屏"
-        : "未安装 SudoVDA 驱动，扩展副屏不可用，当前仅支持镜像主屏";
+    public string DisplayModeDescription
+    {
+        get
+        {
+            if (IsAudioOnlyMode)
+                return "无画面模式：仅传输 48 kHz 无损音频，支持 Android 后台与锁屏持续播放（零 GPU 占用）";
+            if (IsAudioAndPeripheralsMode)
+                return "无画面模式：后台/锁屏播放无损音频，并后台独占设备外接键盘、鼠标与触控板";
+            return CanUseVirtualDisplay
+                ? "作为独立扩展显示器、镜像主屏，或仅传输音频与外设"
+                : "SudoVDA 未就绪（扩展副屏不可用）；可使用镜像主屏、仅音频或音频与外设回传";
+        }
+    }
 
     public string VddBackendDescription => CanUseVirtualDisplay
         ? "创建虚拟扩展屏使用的驱动后端"
@@ -378,18 +397,31 @@ internal sealed class DeviceViewModel : ObservableObject
 
     public int DisplayModeIndex
     {
-        get => CanUseVirtualDisplay ? _preferredDisplayModeIndex : 1;
+        get
+        {
+            int raw = Math.Clamp(Model.DisplayModeIndex, 0, DisplayModeLabels.Length - 1);
+            if (raw == 0 && !CanUseVirtualDisplay) return 1;
+            return raw;
+        }
         set
         {
-            if (!CanUseVirtualDisplay)
+            int clamped = Math.Clamp(value, 0, DisplayModeLabels.Length - 1);
+            if (clamped == 0 && !CanUseVirtualDisplay)
             {
                 OnPropertyChanged();
                 return;
             }
-            int clamped = Math.Clamp(value, 0, DisplayModeLabels.Length - 1);
-            if (_preferredDisplayModeIndex == clamped) return;
-            _preferredDisplayModeIndex = clamped;
+            if (Model.DisplayModeIndex == clamped) return;
+            Model.DisplayModeIndex = clamped;
             OnPropertyChanged();
+            OnPropertyChanged(nameof(IsAudioOnlyMode));
+            OnPropertyChanged(nameof(IsAudioAndPeripheralsMode));
+            OnPropertyChanged(nameof(IsHeadlessAudioMode));
+            OnPropertyChanged(nameof(CanSelectVideoOptions));
+            OnPropertyChanged(nameof(DisplayModeDescription));
+            OnPropertyChanged(nameof(StatusTitle));
+            _toggleBitrateModeCommand.NotifyCanExecuteChanged();
+            _main.SaveRegistry();
             RecalculateEstimate();
             MarkPendingIfStreaming();
         }
@@ -399,6 +431,10 @@ internal sealed class DeviceViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(CanUseVirtualDisplay));
         OnPropertyChanged(nameof(DisplayModeIndex));
+        OnPropertyChanged(nameof(IsAudioOnlyMode));
+        OnPropertyChanged(nameof(IsAudioAndPeripheralsMode));
+        OnPropertyChanged(nameof(IsHeadlessAudioMode));
+        OnPropertyChanged(nameof(CanSelectVideoOptions));
         OnPropertyChanged(nameof(DisplayModeDescription));
         OnPropertyChanged(nameof(VddBackendDescription));
         RecalculateEstimate();
@@ -857,6 +893,26 @@ internal sealed class DeviceViewModel : ObservableObject
 
     public void RecalculateEstimate()
     {
+        string apkTag = !Model.IsConnected
+            ? "离线档案"
+            : (!Model.ClientApkInstalled
+                ? "未安装客户端"
+                : (Model.ClientApkVersionCode < DeviceProbeService.BundledApkVersionCode
+                    ? $"客户端 v{Model.ClientApkVersionName} (可更新)"
+                    : $"客户端 v{Model.ClientApkVersionName}"));
+
+        if (IsHeadlessAudioMode)
+        {
+            BitrateSummary = IsAudioAndPeripheralsMode
+                ? "无画面模式 · 48 kHz 无损音频 (~1.54 Mbps) + 后台外设回传"
+                : "无画面模式 · 仅传输 48 kHz 无损音频 (~1.54 Mbps)";
+            FeasibilityLevel = FeasibilityLevel.Available;
+            FeasibilityBadgeText = "可用";
+            FeasibilitySummary = $"无画面模式 · 零 GPU 占用 · 仅约 1.6 Mbps 音频带宽 · {apkTag}";
+            OnPropertyChanged(nameof(WizardButtonText));
+            return;
+        }
+
         var est = ComputeEstimate();
         string linkLabel = Model.IsWireless ? "无线" : "USB";
         string reserveTag = $"为{(EnableAudio ? "音频/控制" : "控制")}预留 {est.ReservedUsbMbps:0} Mbps";
@@ -886,14 +942,6 @@ internal sealed class DeviceViewModel : ObservableObject
             FeasibilityLevel.Marginal => "边缘",
             _ => "不可用"
         };
-
-        string apkTag = !Model.IsConnected
-            ? "离线档案"
-            : (!Model.ClientApkInstalled
-                ? "未安装客户端"
-                : (Model.ClientApkVersionCode < DeviceProbeService.BundledApkVersionCode
-                    ? $"客户端 v{Model.ClientApkVersionName} (可更新)"
-                    : $"客户端 v{Model.ClientApkVersionName}"));
 
         var parts = new List<string>
         {
@@ -956,6 +1004,24 @@ internal sealed class DeviceViewModel : ObservableObject
 
     public void UpdateLiveTelemetry(TelemetrySample sample)
     {
+        if (IsHeadlessAudioMode)
+        {
+            string audioTag = sample.Mbps > 0.1 ? $"48 kHz 无损音频 ({sample.Mbps:0.2} Mbps)" : "等待音频流";
+            if (IsAudioAndPeripheralsMode)
+            {
+                string exclTag = sample.ExclusiveMode == 2
+                    ? "外设内核独占中 (Ctrl+Alt+Shift+Q 切换)"
+                    : (sample.ExclusiveMode == 1 ? "前台应用级外设回传" : "外设回传就绪");
+                PerfMonitorSummary = $"{audioTag} · {exclTag} · 缓冲 {AudioBufferMs} ms";
+                StatusSubtitle = $"{audioTag} · {exclTag}";
+            }
+            else
+            {
+                PerfMonitorSummary = $"{audioTag} · 后台/锁屏播放就绪 · 缓冲 {AudioBufferMs} ms";
+                StatusSubtitle = $"{audioTag} · 后台/锁屏可用 · 缓冲 {AudioBufferMs} ms";
+            }
+            return;
+        }
         double totalMs = sample.TotalMs > 0 ? sample.TotalMs : (sample.EncMs + sample.LinkMs + sample.DecMs);
         PerfMonitorSummary = $"{sample.Fps:0.0} fps · 编码 {sample.EncMs:0.0} ms · 链路 {sample.LinkMs:0.0} ms · 解码 {sample.DecMs:0.0} ms · {sample.Mbps:0} Mbps";
         StatusSubtitle = $"{sample.Fps:0.0} fps · {totalMs:0.0} ms · {sample.Mbps:0} Mbps";
@@ -996,9 +1062,12 @@ internal sealed class DeviceViewModel : ObservableObject
         int fps = ActiveRefreshHz;
         bool c444 = ChromaIndex == 0;
         bool hdr10 = EnableHdr;
-        bool mirrorMode = !CanUseVirtualDisplay || DisplayModeIndex == 1;
+        PwSessionMode sessionMode = (!testPattern && IsAudioOnlyMode)
+            ? PwSessionMode.AudioOnly
+            : ((!testPattern && IsAudioAndPeripheralsMode) ? PwSessionMode.AudioPeripherals : PwSessionMode.Video);
+        bool mirrorMode = sessionMode == PwSessionMode.Video && (!CanUseVirtualDisplay || DisplayModeIndex == 1);
         int inFlight = InFlightIndex == 1 ? 2 : 1;
-        bool enableAudio = EnableAudio;
+        bool enableAudio = sessionMode != PwSessionMode.Video || EnableAudio;
 
         PwVddBackend vddBackend = VddBackendIndex switch
         {
@@ -1021,10 +1090,15 @@ internal sealed class DeviceViewModel : ObservableObject
             ColorGamutMode = ColorGamutIndex,
             GammaMode = GammaIndex,
             MirrorMode = mirrorMode,
+            SessionMode = sessionMode,
             VddBackend = vddBackend,
             InFlight = inFlight,
             OrientationMode = OrientationMode,
-            InputMask = StreamerService.ComputeInputMask(Model),
+            InputMask = sessionMode == PwSessionMode.AudioOnly
+                ? (byte)0
+                : (sessionMode == PwSessionMode.AudioPeripherals
+                    ? (byte)(StreamerService.ComputeInputMask(Model) & 0x1C)
+                    : StreamerService.ComputeInputMask(Model)),
             EnableAudio = enableAudio,
             AudioBufferMs = AudioBufferMs,
             AudioDevice = enableAudio ? audioDevice : null,

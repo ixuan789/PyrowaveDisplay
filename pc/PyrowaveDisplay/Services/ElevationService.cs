@@ -207,6 +207,13 @@ internal static class ElevationService
         }
 
         string workDir = Path.GetDirectoryName(scriptPath) ?? AppContext.BaseDirectory;
+        bool isSudoVda = scriptPath.Contains("sudovda", StringComparison.OrdinalIgnoreCase);
+
+        if (isSudoVda)
+        {
+            return ExecuteSudoVdaInstallOrRepairSync(scriptPath, workDir);
+        }
+
         string psArgs = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{scriptPath}\"";
         var (exitCode, output) = RunHiddenToolSync("powershell.exe", psArgs, workDir, timeoutMs: 180_000);
 
@@ -222,6 +229,146 @@ internal static class ElevationService
 
         string tail = ExtractErrorSummary(output, $"安装脚本退出码 {exitCode}");
         return new ElevatedActionResult(false, false, false, tail, output);
+    }
+
+    private static ElevatedActionResult ExecuteSudoVdaInstallOrRepairSync(string scriptPath, string workDir)
+    {
+        const string sudoHwId = "root\\sudomaker\\sudovda";
+        const string displayClassGuid = "{4D36E968-E325-11CE-BFC1-08002BE10318}";
+        var log = new StringBuilder();
+
+        static bool IsSudoVdaHealthy(out bool present, out uint problem)
+        {
+            var (p, started, prob) = Win32Interop.ProbePnpDriverByHardwareId(Win32Interop.GuidDevClassDisplay, sudoHwId);
+            present = p;
+            problem = prob;
+            return p && started && prob == 0;
+        }
+
+        // Case 1: SudoVDA device node already exists but is crashed (Code 43) or disabled (Code 22).
+        // Upstream install.ps1 skips when Driver Store already has >=1.10.9.289, so repair the PnP node directly.
+        if (!IsSudoVdaHealthy(out bool prePresent, out uint preProblem) && prePresent)
+        {
+            log.AppendLine($"[SudoVDA] 检测到已有设备节点异常 (problem={preProblem})，尝试启用并重启设备节点...");
+            string restartScript = """
+                $devs = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+                    $hw = (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction SilentlyContinue).Data
+                    $hw -and (($hw -join ',') -match 'sudomaker\\sudovda')
+                })
+                foreach ($d in $devs) {
+                    Write-Output ("Restarting " + $d.InstanceId + " (Status=" + $d.Status + ")")
+                    pnputil /enable-device $d.InstanceId 2>&1 | Out-String | Write-Output
+                    pnputil /restart-device $d.InstanceId 2>&1 | Out-String | Write-Output
+                }
+                """;
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(restartScript));
+            var (_, restartOut) = RunHiddenToolSync(
+                "powershell.exe",
+                $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}",
+                workDir,
+                timeoutMs: 30_000);
+            if (!string.IsNullOrWhiteSpace(restartOut)) log.AppendLine(restartOut);
+
+            System.Threading.Thread.Sleep(1500);
+            if (IsSudoVdaHealthy(out _, out _))
+            {
+                return new ElevatedActionResult(true, false, false, "已重启并修复 SudoVDA 虚拟显示器驱动", log.ToString());
+            }
+
+            log.AppendLine("[SudoVDA] 仅重启节点未能恢复，尝试通过 nefconc 重建设备节点...");
+            if (TryRebuildSudoVdaNode(workDir, sudoHwId, displayClassGuid, log))
+            {
+                System.Threading.Thread.Sleep(1500);
+                if (IsSudoVdaHealthy(out _, out _))
+                {
+                    return new ElevatedActionResult(true, false, false, "已重建并修复 SudoVDA 虚拟显示器驱动", log.ToString());
+                }
+            }
+        }
+
+        // Case 2: Standard upstream install.ps1 flow.
+        string psArgs = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{scriptPath}\"";
+        var (exitCode, output) = RunHiddenToolSync("powershell.exe", psArgs, workDir, timeoutMs: 180_000);
+        if (!string.IsNullOrWhiteSpace(output)) log.AppendLine(output);
+
+        bool rebootRequired = exitCode == 3010
+            || output.Contains("reboot is required", StringComparison.OrdinalIgnoreCase)
+            || output.Contains("需要重启", StringComparison.OrdinalIgnoreCase);
+
+        if (exitCode == 0 || exitCode == 3010)
+        {
+            System.Threading.Thread.Sleep(1000);
+            if (IsSudoVdaHealthy(out _, out _))
+            {
+                string msg = rebootRequired ? "驱动安装完成，重启电脑后生效" : "驱动安装成功";
+                return new ElevatedActionResult(true, false, rebootRequired, msg, log.ToString());
+            }
+
+            // If install.ps1 skipped because Driver Store already had an equal/newer INF while the
+            // device node is missing or broken, force-rebuild the device node with nefconc.
+            if (!rebootRequired)
+            {
+                log.AppendLine("[SudoVDA] 安装脚本完成但设备节点仍未就绪，尝试重建虚拟显示器设备节点...");
+                if (TryRebuildSudoVdaNode(workDir, sudoHwId, displayClassGuid, log))
+                {
+                    System.Threading.Thread.Sleep(1500);
+                    if (IsSudoVdaHealthy(out _, out _))
+                    {
+                        return new ElevatedActionResult(true, false, false, "已重建并修复 SudoVDA 虚拟显示器驱动", log.ToString());
+                    }
+                }
+            }
+
+            if (rebootRequired)
+            {
+                return new ElevatedActionResult(true, false, true, "驱动已安装，请重启电脑以激活 SudoVDA", log.ToString());
+            }
+
+            IsSudoVdaHealthy(out bool postPresent, out uint postProb);
+            string failMsg = postPresent
+                ? $"SudoVDA 驱动节点仍处于异常状态（错误代码 {postProb}），建议重启电脑后再试"
+                : "SudoVDA 驱动包已在系统存储中，但虚拟显示设备节点未能启动，建议重启电脑后再试";
+            return new ElevatedActionResult(false, false, false, failMsg, log.ToString());
+        }
+
+        string tail = ExtractErrorSummary(output, $"安装脚本退出码 {exitCode}");
+        return new ElevatedActionResult(false, false, false, tail, log.ToString());
+    }
+
+    private static bool TryRebuildSudoVdaNode(string workDir, string hardwareId, string classGuid, StringBuilder log)
+    {
+        string nefconc = Path.Combine(workDir, "nefconc.exe");
+        string infPath = Path.Combine(workDir, "SudoVDA.inf");
+        if (!File.Exists(nefconc) || !File.Exists(infPath))
+        {
+            log.AppendLine("[SudoVDA] 缺少 nefconc.exe 或 SudoVDA.inf，无法重建设备节点");
+            return false;
+        }
+
+        var (rmRc, rmOut) = RunHiddenToolSync(
+            nefconc,
+            $"--remove-device-node --hardware-id {hardwareId} --class-guid {classGuid}",
+            workDir,
+            timeoutMs: 30_000);
+        log.AppendLine($"[nefconc remove rc={rmRc}] {rmOut}");
+
+        System.Threading.Thread.Sleep(500);
+
+        var (crRc, crOut) = RunHiddenToolSync(
+            nefconc,
+            $"--create-device-node --class-name Display --class-guid {classGuid} --hardware-id {hardwareId}",
+            workDir,
+            timeoutMs: 30_000);
+        log.AppendLine($"[nefconc create rc={crRc}] {crOut}");
+        if (crRc != 0) return false;
+
+        var (inRc, inOut) = RunHiddenToolSync(
+            nefconc,
+            "--install-driver --inf-path SudoVDA.inf",
+            workDir,
+            timeoutMs: 60_000);
+        log.AppendLine($"[nefconc install rc={inRc}] {inOut}");
+        return inRc == 0 || inRc == 3010;
     }
 
     private static ElevatedActionResult ExecuteAutoStartTaskSync(bool enable, string? targetExe)

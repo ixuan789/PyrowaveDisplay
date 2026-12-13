@@ -16,8 +16,8 @@ namespace PyrowaveDisplay.Services;
 
 internal static partial class DeviceProbeService
 {
-    public const string BundledApkVersionName = "1.6";
-    public const int BundledApkVersionCode = 7;
+    public const string BundledApkVersionName = "1.8";
+    public const int BundledApkVersionCode = 9;
 
     [GeneratedRegex(@"versionCode=(\d+)")]
     private static partial Regex VersionCodeRegex();
@@ -228,6 +228,43 @@ internal static partial class DeviceProbeService
     {
         if (string.IsNullOrWhiteSpace(serial)) return;
         await RunProcessAsync(FindAdbExecutable(), $"-s \"{serial}\" shell am start -n org.pyrowave.usbdisplay/.MainActivity", timeoutMs).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Starts Android's foreground media playback service directly in the background (works even on lock screen).
+    /// Falls back to launching MainActivity with background_audio=true on OEM ROMs or older APKs.
+    /// </summary>
+    public static async Task WakeAndroidAudioServiceAsync(string serial, int timeoutMs = 3500)
+    {
+        if (string.IsNullOrWhiteSpace(serial)) return;
+        string adb = FindAdbExecutable();
+        // Best-effort grant POST_NOTIFICATIONS and whitelist from Doze / OEM background freezers
+        // (e.g. Xiaomi HyperOS GreezeManager) so headless audio stays active in background & lock screen.
+        await RunProcessAsync(
+            adb,
+            $"-s \"{serial}\" shell \"pm grant org.pyrowave.usbdisplay android.permission.POST_NOTIFICATIONS 2>/dev/null || true; " +
+            "dumpsys deviceidle whitelist +org.pyrowave.usbdisplay 2>/dev/null || true; " +
+            "cmd appops set org.pyrowave.usbdisplay RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true; " +
+            "cmd appops set org.pyrowave.usbdisplay RUN_IN_BACKGROUND allow 2>/dev/null || true\"",
+            2000).ConfigureAwait(false);
+
+        var (rc, output) = await RunProcessAsync(
+            adb,
+            $"-s \"{serial}\" shell am start-foreground-service -n org.pyrowave.usbdisplay/.AudioBridgeService --ez background_mode true",
+            timeoutMs).ConfigureAwait(false);
+
+        bool startedOk = rc == 0
+            && !output.Contains("Error:", StringComparison.OrdinalIgnoreCase)
+            && !output.Contains("Not allowed", StringComparison.OrdinalIgnoreCase)
+            && !output.Contains("Exception", StringComparison.OrdinalIgnoreCase);
+
+        if (!startedOk)
+        {
+            await RunProcessAsync(
+                adb,
+                $"-s \"{serial}\" shell am start -n org.pyrowave.usbdisplay/.MainActivity --ez background_audio true",
+                timeoutMs).ConfigureAwait(false);
+        }
     }
 
     public static async Task<(bool Installed, string VersionName, int VersionCode)> ProbeApkVersionAsync(string serial)
@@ -483,6 +520,34 @@ internal static partial class DeviceProbeService
 
     private static void ProbeOptionalHostDrivers(HostEnvironmentInfo info)
     {
+        // SudoVDA PnP fallback: when the UMDF device node is crashed (Code 43) or disabled (Code 22),
+        // its device interface disappears so pw_probe_vdd_status reports Present=0. Check Display PnP
+        // nodes directly so the UI can distinguish "not installed" vs "installed but offline/errored".
+        if (!info.SudoVdaReady)
+        {
+            var (present, started, problem) = Win32Interop.ProbePnpDriverByHardwareId(
+                Win32Interop.GuidDevClassDisplay, "root\\sudomaker\\sudovda");
+            if (present)
+            {
+                info.SudoVdaPresent = true;
+                info.SudoVdaProblemCode = problem;
+                if (!started)
+                {
+                    info.SudoVdaStatus = problem switch
+                    {
+                        22 => "已安装但已被禁用（设备管理器代码 22）",
+                        43 => "已安装但已脱机/崩溃（错误代码 43）",
+                        > 0 => $"已安装但异常（错误代码 {problem}）",
+                        _ => "已安装但未启动"
+                    };
+                }
+                else if (info.SudoVdaStatus == "未安装")
+                {
+                    info.SudoVdaStatus = "已安装但接口未就绪";
+                }
+            }
+        }
+
         // Steam Streaming Speakers: check active WASAPI render endpoint or started PnP device node.
         bool steamEndpoint = info.AudioDevices.Any(a =>
             a.Contains("Steam Streaming Speakers", StringComparison.OrdinalIgnoreCase));

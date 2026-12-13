@@ -78,6 +78,7 @@ internal static unsafe class Win32Interop
     private const uint BI_RGB = 0;
     private const uint DIB_RGB_COLORS = 0;
 
+    public static readonly Guid GuidDevClassDisplay = new("4d36e968-e325-11ce-bfc1-08002be10318");
     public static readonly Guid GuidDevClassMedia = new("4d36e96c-e325-11ce-bfc1-08002be10318");
     public static readonly Guid GuidDevClassHidClass = new("745a17a0-74d3-11d0-b6fe-00a0c90f57da");
     private static readonly Guid GuidDevInterfaceUsbHub = new("f18a0e88-c30c-11d0-8815-00a0c906bed8");

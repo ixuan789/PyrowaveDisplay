@@ -19,6 +19,7 @@
 #define MAX_TP_SLOTS 10
 #define MASK_KEYBOARD 0x04
 #define MASK_MOUSE 0x08
+#define MASK_WATCH_HOTPLUG 0x80
 #define BITS_PER_LONG (8 * sizeof(unsigned long))
 #define NLONGS(x) (((x) + BITS_PER_LONG - 1) / BITS_PER_LONG)
 
@@ -287,8 +288,10 @@ static bool emit_trackpad_frame(const GrabDev *d) {
 }
 
 int main(int argc, char **argv) {
-    int mask = (argc >= 2) ? (int)strtol(argv[1], NULL, 0) : 0;
-    if ((mask & (MASK_KEYBOARD | MASK_MOUSE)) == 0) {
+    int raw_mask = (argc >= 2) ? (int)strtol(argv[1], NULL, 0) : 0;
+    bool watch_hotplug = (raw_mask & MASK_WATCH_HOTPLUG) != 0;
+    int mask = raw_mask & (MASK_KEYBOARD | MASK_MOUSE);
+    if (mask == 0) {
         emit_line("FALLBACK reason=mask_disabled\n");
         return 0;
     }
@@ -306,7 +309,7 @@ int main(int argc, char **argv) {
     int eacces_count = 0;
 
     scan_and_grab(devs, &dev_count, mask, true, &eacces_count);
-    if (dev_count == 0) {
+    if (dev_count == 0 && (!watch_hotplug || eacces_count > 0)) {
         emit_line("FALLBACK reason=%s\n", eacces_count > 0 ? "permission_denied" : "no_devices");
         return 0;
     }
@@ -327,7 +330,7 @@ int main(int argc, char **argv) {
     int64_t last_scan_ms = now_ms();
     int64_t last_hb_ms = last_scan_ms;
 
-    while (!g_stop && dev_count > 0) {
+    while (!g_stop && (dev_count > 0 || watch_hotplug)) {
         // pfds[0..dev_count-1] = evdev fds; pfds[dev_count] = STDIN; pfds[dev_count+1] = STDOUT
         struct pollfd pfds[MAX_DEVICES + 2];
         for (int i = 0; i < dev_count; i++) {

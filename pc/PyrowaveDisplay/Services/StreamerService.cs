@@ -21,6 +21,7 @@ internal sealed class StreamLaunchOptions
     public int ColorGamutMode { get; init; } = 1;
     public int GammaMode { get; init; }
     public bool MirrorMode { get; init; }
+    public PwSessionMode SessionMode { get; init; } = PwSessionMode.Video;
     public PwVddBackend VddBackend { get; init; } = PwVddBackend.Auto;
     public int InFlight { get; init; } = 2;
     public int OrientationMode { get; init; }
@@ -146,8 +147,15 @@ internal sealed class StreamerService : IDisposable
                 return (false, dllErr);
             }
 
-            // Best-effort wake Android client before connecting
-            await DeviceProbeService.WakeAndroidClientAsync(opt.Device.Serial, 2500).ConfigureAwait(false);
+            // Wake Android background media service for headless audio modes, or Activity for video display modes.
+            if (opt.SessionMode != PwSessionMode.Video)
+            {
+                await DeviceProbeService.WakeAndroidAudioServiceAsync(opt.Device.Serial, 3500).ConfigureAwait(false);
+            }
+            else
+            {
+                await DeviceProbeService.WakeAndroidClientAsync(opt.Device.Serial, 2500).ConfigureAwait(false);
+            }
 
             string? cleanAudio = null;
             if (opt.EnableAudio && !string.IsNullOrWhiteSpace(opt.AudioDevice))
@@ -175,7 +183,13 @@ internal sealed class StreamerService : IDisposable
                 return (false, err);
             }
 
-            PushLog($"单进程核心会话已启动: {opt.Device.ShortTitle} ({opt.Width}×{opt.Height} @ {opt.Fps} Hz, {(opt.Chroma444 ? "4:4:4" : "4:2:0")}, {(opt.Hdr10 ? "HDR10" : "SDR")})");
+            string modeDesc = opt.SessionMode switch
+            {
+                PwSessionMode.AudioOnly => "仅音频模式 (48 kHz 无损 · 后台/锁屏)",
+                PwSessionMode.AudioPeripherals => "音频与外设回传 (48 kHz 无损 + 后台键鼠/触控板独占)",
+                _ => $"{opt.Width}×{opt.Height} @ {opt.Fps} Hz, {(opt.Chroma444 ? "4:4:4" : "4:2:0")}, {(opt.Hdr10 ? "HDR10" : "SDR")}"
+            };
+            PushLog($"单进程核心会话已启动: {opt.Device.ShortTitle} ({modeDesc})");
             return (true, "已启动");
         }
         catch (Exception ex)
@@ -343,7 +357,8 @@ internal sealed class StreamerService : IDisposable
                 HasGpuLuid = (byte)(opt.HasGpuLuid ? 1 : 0),
                 GpuLuidLow = opt.GpuLuidLow,
                 GpuLuidHigh = opt.GpuLuidHigh,
-                AudioBufferMs = opt.AudioBufferMs
+                AudioBufferMs = opt.AudioBufferMs,
+                SessionMode = (byte)opt.SessionMode
             };
 
             var cbs = new PyrowaveCoreNative.PwSessionCallbacks

@@ -45,6 +45,13 @@ internal enum PwVddBackend : int
     SudoVda = 2
 }
 
+internal enum PwSessionMode : byte
+{
+    Video = 0,
+    AudioOnly = 1,
+    AudioPeripherals = 2
+}
+
 /// <summary>
 /// Byte-for-byte NativeAOT-safe C ABI bindings for pyrowave_core.dll (pc/src/pw_core.h).
 /// All structs are strictly blittable with LayoutKind.Sequential and uint struct_size.
@@ -52,7 +59,7 @@ internal enum PwVddBackend : int
 internal static unsafe class PyrowaveCoreNative
 {
     public const string DllName = "pyrowave_core.dll";
-    public const uint ExpectedAbiVersion = 3;
+    public const uint ExpectedAbiVersion = 4;
 
     // ---- 1. Host capability probing ----
 
@@ -195,7 +202,8 @@ internal static unsafe class PyrowaveCoreNative
         public uint GpuLuidLow;
         public int GpuLuidHigh;
         public ushort AudioBufferMs;
-        private ushort _padAudio;
+        public byte SessionMode;
+        private byte _padAudio;
         private uint _padEnd;
     }
 
